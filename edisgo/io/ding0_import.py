@@ -114,13 +114,31 @@ def import_ding0_grid(path, edisgo_obj, legacy_ding0_grids=True):
     else:
         edisgo_obj.topology.buses_df["in_building"] = False
         grid.generators = grid.generators.rename(columns={"gens_id": "source_id"})
+    # Older exports may omit optional source references and detailed use cases.
+    for column in ("source_id", "use_case"):
+        if column not in grid.loads.columns:
+            grid.loads[column] = None
+    if grid.loads.empty:
+        # Empty exports may omit custom columns; retain the eDisGo table schema.
+        grid.loads = grid.loads.reindex(columns=edisgo_obj.topology.loads_df.columns)
     edisgo_obj.topology.loads_df = grid.loads[edisgo_obj.topology.loads_df.columns]
     # drop slack generator from generators
     slack = grid.generators.loc[grid.generators.control == "Slack"].index
     grid.generators.drop(slack, inplace=True)
+    if grid.generators.empty:
+        # Empty exports may omit custom columns; retain the eDisGo table schema.
+        grid.generators = grid.generators.reindex(
+            columns=edisgo_obj.topology.generators_df.columns
+        )
     edisgo_obj.topology.generators_df = grid.generators[
         edisgo_obj.topology.generators_df.columns
     ]
+    # Older exports may omit optional building/source references and storage types.
+    for column in ("building_id", "source_id", "type"):
+        if column not in grid.storage_units.columns:
+            grid.storage_units[column] = None
+    # PyPSA represents missing storage types by its default empty string.
+    grid.storage_units["type"] = grid.storage_units["type"].replace("", None)
     edisgo_obj.topology.storage_units_df = grid.storage_units[
         edisgo_obj.topology.storage_units_df.columns
     ]
