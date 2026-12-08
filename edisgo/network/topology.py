@@ -56,6 +56,8 @@ COLUMNS = {
         "annual_consumption",
         "sector",
         "number_households",
+        "source_id",
+        "use_case",
     ],
     "generators_df": [
         "bus",
@@ -73,6 +75,9 @@ COLUMNS = {
         "max_hours",
         "efficiency_store",
         "efficiency_dispatch",
+        "building_id",
+        "source_id",
+        "type",
     ],
     "transformers_df": ["bus0", "bus1", "x_pu", "r_pu", "s_nom", "type_info"],
     "lines_df": [
@@ -289,6 +294,15 @@ class Topology:
                 Number of households in the building. This information is currently not
                 used in eDisGo.
 
+            source_id : str, int or None
+                Identifier of the load in the source dataset, if available. May be
+                missing in older exports or for loads without a source reference.
+
+            use_case : str or None
+                Detailed use case from the source dataset, if available, e.g.
+                'bus_depot' or 'urban_fast' for charging points. Preserved as metadata
+                alongside the broader category in `sector`.
+
         Returns
         --------
         :pandas:`pandas.DataFrame<DataFrame>`
@@ -394,6 +408,20 @@ class Topology:
             efficiency_dispatch : float
                 Efficiency of storage system in case of discharging. So far only used in
                 :func:`~.edisgo.flex_opt.battery_storage_operation.apply_reference_operation.`
+
+            building_id : int or None
+                ID of the building the storage is associated with, if known. Used to
+                match home storage to loads and PV systems for reference operation.
+                May be missing for older exports or storage without a building
+                association.
+
+            source_id : str, int or None
+                Identifier of the storage in the source dataset, if available. May be
+                missing in older exports or for storage without a source reference.
+
+            type : str or None
+                Storage category from the source dataset, e.g. 'home_storage' or
+                'large_storage'. May be missing in older exports.
 
         Returns
         --------
