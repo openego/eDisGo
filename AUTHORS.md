@@ -37,7 +37,6 @@ identities consolidated via [`.mailmap`](.mailmap)):
 | Clara Büttner | 2 |
 | Malte Scharf | 1 |
 | Martin Soethe | 1 |
-| sapunyangkut | 1 |
 
 The bundled Julia OPF package (`edisgo/opf/eDisGo_OPF.jl`) was written by Maike Held.
 
@@ -52,7 +51,6 @@ Commits since `v0.3.0`:
 | Jeremias Donner | 5 |
 | Moritz Schlösser | 3 |
 | Clara Büttner | 2 |
-| sapunyangkut | 1 |
 
 ## Contributions to release 0.3.0
 
