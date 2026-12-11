@@ -100,15 +100,45 @@ Changes
   ``import_overlying_grid_data``. Both consumers look the ID up in that form, so a float
   label from eTraGo silently missed the feed-in and raised a ``KeyError`` on the
   central thermal-storage state of charge
-* Bounded the district heating heat demand at zero after subtracting the overlying
-  grid's feed-in from other heat sources in
-  :func:`~.tools.tools.aggregate_district_heating_components`. In a time step where
-  solar thermal or geothermal deliver more than the network needs, the remaining
-  demand went negative, and
-  :meth:`~.edisgo.EDisGo.apply_heat_pump_operating_strategy` divided it by the COP
-  into a negative load — the power-to-heat unit fed the grid instead of being
-  switched off. The power flow used that injection unchecked. A warning now names
-  the district heating area and the number of affected time steps
+* Stopped district heating power-to-heat units from feeding the grid. After the
+  overlying grid's feed-in from other heat sources is subtracted in
+  :func:`~.tools.tools.aggregate_district_heating_components`, the remaining heat
+  demand is negative in a time step where the other sources deliver more than the
+  network needs, and :meth:`~.edisgo.EDisGo.apply_heat_pump_operating_strategy`
+  divided it by the COP into a negative load. The operating strategy now bounds the
+  load at zero. The remaining heat demand stays negative, so that the OPF can put
+  that heat into the thermal storage of the unit, e.g. while eTraGo charges the
+  storage of the area. A warning names the district heating area and the number of
+  affected time steps
+* ``import_overlying_grid_data`` sets up the thermal storage units from the
+  capacities and efficiencies eGo hands over from eTraGo
+  (``thermal_storage_decentral_capacity``, ``thermal_storage_central_capacity`` and
+  their ``_efficiency``), with ``source: etrago`` and from the CSV files of
+  ``source: csv``. Before, they were dropped, so every heat pump had a thermal
+  storage of 0 MWh in an eGo run and could not shift its operation. The storage for
+  individual heating is split between the heat pumps by nominal power, for as many
+  heat pumps as the capacity allows with at least 1 MWh per MW. The storage of a
+  district heating area goes to its heat pump as a whole. The OPF still ignores the
+  efficiency of thermal storage units and limits their power to the capacity per
+  hour. Only a storage for individual heating has a standing loss, of 4 % per day
+* Fixed ``to_powermodels`` failing with a ``ValueError`` (``Shape of passed values is
+  (168, …), indices imply (169, …)``) for heat pumps with thermal storage on a time
+  index of several intervals, e.g. after ``select_critical_timesteps``. The state of
+  charge of the thermal storage units from the overlying grid lacks the end-of-period
+  step after every interval but the last. ``to_powermodels`` now aligns it onto the
+  time index plus that step, as for batteries, and where the step is missing takes the
+  last state of charge of the interval (openego/eDisGo#885)
+* ``import_overlying_grid_data`` sets ``max_hours`` of all storage units to
+  ``storage_units_max_hours`` from eTraGo, with ``source: etrago`` and from
+  ``storage_units_max_hours.csv`` with ``source: csv``. eTraGo gives the state of
+  charge of the batteries in p.u. of its own storage capacity. With the ``max_hours``
+  from egon-data (6 h) instead of eTraGo's (2 h for home batteries), the storage units
+  had three times the energy of eTraGo. This changes the storage capacity
+  ``p_nom * max_hours`` in the OPF and in the reference operation
+* The default of ``OverlyingGrid.renewables_potential`` is an empty DataFrame
+  instead of an empty Series. ``from_csv`` turned a ``renewables_potential.csv`` with
+  a single carrier into a Series, and setting the generator time series from it
+  raised ``'ts_generators' must either be a pandas DataFrame or 'oedb'``
 * Corrected the aggregated COP of a district heating area in
   :func:`~.tools.tools.aggregate_district_heating_components`. When the heat pump
   and the resistive heater of an area are merged, the COP of the combined component
