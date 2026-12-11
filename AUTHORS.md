@@ -17,26 +17,40 @@ identities consolidated via [`.mailmap`](.mailmap)):
 
 | Contributor | Commits |
 |---|---|
-| Birgit Schachler | 2307 |
+| Birgit Schachler | 2308 |
 | Maike Held | 453 |
 | Guido Plessmann | 364 |
+| Jonas Danke | 270 |
 | Kilian Helfenbein | 268 |
 | Jonathan Amme | 258 |
-| Jonas Danke | 227 |
 | Anya Heider | 176 |
 | Bharadwaj Narasimhan | 157 |
 | Elias Trommer | 65 |
 | Malte Jahn | 50 |
 | Jaap Pedersen | 48 |
 | mltja | 29 |
-| Nader Algherbawi | 18 |
+| Nader Algherbawi | 25 |
+| Moritz Schlösser | 10 |
 | Jonas Jeckstadt | 8 |
-| Moritz Schlösser | 7 |
+| Jeremias Donner | 6 |
 | Santiago Infantino Moreno | 6 |
+| Clara Büttner | 2 |
 | Malte Scharf | 1 |
 | Martin Soethe | 1 |
 
 The bundled Julia OPF package (`edisgo/opf/eDisGo_OPF.jl`) was written by Maike Held.
+
+## Contributions to release 0.4.0
+
+Commits since `v0.3.0`:
+
+| Contributor | Commits |
+|---|---|
+| Jonas Danke | 35 |
+| Nader Algherbawi | 7 |
+| Jeremias Donner | 5 |
+| Moritz Schlösser | 3 |
+| Clara Büttner | 2 |
 
 ## Contributions to release 0.3.0
 
@@ -59,7 +73,7 @@ To regenerate these numbers:
 
 ```bash
 git shortlog -sn                # all time
-git shortlog -sn v0.2.1..dev    # this release
+git shortlog -sn v0.3.0..dev    # this release
 ```
 
 The authoritative record of who wrote what is the version control history; this file
