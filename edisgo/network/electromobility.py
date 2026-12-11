@@ -23,7 +23,7 @@ import pandas as pd
 from sklearn import preprocessing
 
 from edisgo.network.components import PotentialChargingParks
-from edisgo.tools.tools import align_series_to_timeindex
+from edisgo.tools.tools import align_to_edisgo_timeindex
 
 if "READTHEDOCS" not in os.environ:
     import geopandas as gpd
@@ -399,18 +399,12 @@ class Electromobility:
 
         Notes
         -----
-        The bands are always built spanning SimBEV's own native calendar and
-        simulated date range (independent of ``edisgo_obj.timeseries.timeindex``
-        - a charging process straddling a later window's boundary must still
-        count toward the band inside that window). If
-        ``edisgo_obj.timeseries.timeindex`` is non-empty, the returned/stored
-        bands are then year-aligned (SimBEV's calendar is commonly a fixed
-        reference year, independent of the scenario year) and trimmed to
-        exactly that timeindex - this is done regardless of `resample`, since
-        it is a correctness fix (avoiding a ``KeyError`` when a consumer later
-        indexes the bands by ``edisgo_obj.timeseries.timeindex``), not an
-        optional resampling convenience. When the timeindex is empty, the
-        bands are returned untouched, spanning SimBEV's own range/calendar.
+        The bands are built in SimBEV's own calendar, so that a charging process
+        starting before the time index still counts toward the bands inside it.
+        In case ``edisgo_obj.timeseries.timeindex`` is set, the returned bands
+        are aligned to it, regardless of `resample`, see
+        :func:`~.tools.tools.align_to_edisgo_timeindex`. Without a time index
+        they are kept in SimBEV's calendar and resolution.
 
         Returns
         --------
@@ -489,6 +483,64 @@ class Electromobility:
                 start=start_date, periods=t_max + 1, freq=f"{stepsize}min"
             )
 
+        # Only build the bands from the charging processes that overlap the
+        # time index (the window from its first to its last time step). The
+        # SimBEV data can be for another year than the time index, so the time
+        # index is shifted to the SimBEV year to find the window, as
+        # `align_to_edisgo_timeindex` shifts the bands back below. The bands
+        # start at the earlier of the window start and the first of these
+        # charging processes and reach one step past the later of the window
+        # end and the end of the last of these processes, because processes
+        # ending on the last step are dropped below. The bands are reduced to
+        # the time index at the end.
+        edisgo_timeindex = edisgo_obj.timeseries.timeindex
+        if len(edisgo_timeindex) > 0:
+            year_diff = flex_band_index[0].year - edisgo_timeindex[0].year
+            simbev_calendar_timeindex = edisgo_timeindex + pd.DateOffset(
+                years=year_diff
+            )
+            window_start_step = int(
+                (simbev_calendar_timeindex.min() - flex_band_index[0])
+                / pd.Timedelta(f"{stepsize}min")
+            )
+            window_end_step = int(
+                (simbev_calendar_timeindex.max() - flex_band_index[0])
+                / pd.Timedelta(f"{stepsize}min")
+            )
+
+            overlaps_window = (
+                self.charging_processes_df.park_end_timesteps >= window_start_step
+            ) & (self.charging_processes_df.park_start_timesteps <= window_end_step)
+            relevant_processes = self.charging_processes_df.loc[overlaps_window]
+
+            if relevant_processes.empty:
+                # no charging process overlaps the window, so the bands only
+                # cover the window
+                array_start_step = window_start_step
+                array_end_step = window_end_step
+            else:
+                array_start_step = min(
+                    window_start_step,
+                    int(relevant_processes.park_start_timesteps.min()),
+                )
+                array_end_step = (
+                    max(
+                        window_end_step,
+                        int(relevant_processes.park_end_timesteps.max()),
+                    )
+                    + 1
+                )
+
+            flex_band_index = pd.date_range(
+                start=flex_band_index[0]
+                + pd.Timedelta(f"{array_start_step * stepsize}min"),
+                periods=max(array_end_step - array_start_step + 1, 0),
+                freq=f"{stepsize}min",
+            )
+        else:
+            relevant_processes = self.charging_processes_df
+            array_start_step = 0
+
         # set up bands
         n_steps = len(flex_band_index)
         tmp_idx = range(n_steps)
@@ -502,14 +554,21 @@ class Electromobility:
         # map every charging process to the column (charging point) it belongs to;
         # processes of charging points outside `cps` map to -1 and are dropped
         park_to_cp = self.integrated_charging_parks_df["edisgo_id"]
-        proc = self.charging_processes_df
+        proc = relevant_processes
         col = cps.index.get_indexer(proc["charging_park_id"].map(park_to_cp))
-        end_all = proc["park_end_timesteps"].to_numpy()
+        # shift into the (possibly truncated) array's own step space - never
+        # clamped, since the array was sized to cover every retained event's
+        # true end above
+        start_all = proc["park_start_timesteps"].to_numpy() - array_start_step
+        end_all = proc["park_end_timesteps"].to_numpy() - array_start_step
         # the last time step can lead to problems --> skip those processes
         keep = (col >= 0) & (end_all != n_steps - 1)
 
         col = col[keep]
-        sub = proc.loc[keep]
+        sub = proc.loc[keep].assign(
+            park_start_timesteps=start_all[keep],
+            park_end_timesteps=end_all[keep],
+        )
         start = sub["park_start_timesteps"].to_numpy().astype(int)
         end = sub["park_end_timesteps"].to_numpy().astype(int)
         power = sub["nominal_charging_capacity_kW"].to_numpy(dtype=float)
@@ -599,24 +658,17 @@ class Electromobility:
         # sanity check
         self.check_integrity()
 
-        # Scope the bands to edisgo_obj's own timeindex, so this method is
-        # correct regardless of caller (not just the run pipeline, which
-        # previously had to patch this up itself via
-        # reduce_timeseries_data_to_given_timeindex right after calling this
-        # method). The bands built above always span SimBEV's own native
-        # calendar (its start_date, typically a fixed reference year like
-        # 2011) and simulated range - independent of edisgo_timeindex, which
-        # is why this can't just be a `.loc[edisgo_timeindex]` here: a year
-        # mismatch alone would raise KeyError, and a shorter/different-range
-        # edisgo_timeindex would too. align_series_to_timeindex year-shifts
-        # and reindexes (filling any still-missing steps with NaN rather than
-        # raising) before the final trim below.
-        if len(edisgo_timeindex) > 0:
+        # In case a time index is set, align the bands to it. The bands are built
+        # in SimBEV's own calendar and simulated range, so they are relabelled to
+        # the year of the time index and reindexed onto it, see
+        # align_to_edisgo_timeindex. Without a time index the bands are kept as
+        # they are.
+        if not edisgo_timeindex.empty:
             for key, df in self.flexibility_bands.items():
                 if not df.empty:
-                    self.flexibility_bands[key] = align_series_to_timeindex(
-                        df, edisgo_timeindex
-                    ).loc[edisgo_timeindex]
+                    self.flexibility_bands[key] = align_to_edisgo_timeindex(
+                        edisgo_obj, df, name=f"flexibility_bands['{key}']"
+                    )
 
         return self.flexibility_bands
 

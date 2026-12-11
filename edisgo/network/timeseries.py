@@ -23,7 +23,13 @@ import pandas as pd
 
 from edisgo.flex_opt import q_control
 from edisgo.io import timeseries_import
-from edisgo.tools.tools import assign_voltage_level_to_component, resample
+from edisgo.tools.tools import (
+    assign_voltage_level_to_component,
+    check_timeindex_coverage,
+    resample,
+    shift_to_reference_year,
+    split_into_contiguous_runs,
+)
 
 if TYPE_CHECKING:
     from edisgo import EDisGo
@@ -69,6 +75,9 @@ class TimeSeries:
         Is used to distinguish between normal time series analysis and worst-case
         analysis. Is determined by checking if the timindex starts before 1971 as the
         default for worst-case is 1970. Be mindful when creating your own worst-cases.
+        1970 is a deliberate marker for worst-case time steps and does not follow the
+        reference year configured in ``[timeindex] reference_year`` (see
+        :func:`~.tools.tools.get_reference_year`).
 
         Returns
         -------
@@ -115,8 +124,19 @@ class TimeSeries:
         except AttributeError:
             return pd.DataFrame(index=self.timeindex)
         except KeyError:
+            data_index = getattr(self, f"_{attribute}").index
+            cause = ""
+            if (
+                isinstance(data_index, pd.DatetimeIndex)
+                and len(data_index) > 0
+                and data_index[0].year != self.timeindex[0].year
+            ):
+                cause = (
+                    f" {attribute} is indexed in year {data_index[0].year}, the "
+                    f"time index in year {self.timeindex[0].year}."
+                )
             logger.warning(
-                f"Timeindex and {attribute} have deviating indices. "
+                f"Timeindex and {attribute} have deviating indices.{cause} "
                 "Empty dataframe will be returned."
             )
             return pd.DataFrame(index=self.timeindex)
@@ -615,6 +635,11 @@ class TimeSeries:
 
         Also be aware that loads for which type information is not set are handled
         as conventional loads.
+
+        The generated worst-case time steps are indexed starting 1 January 1970 (see
+        :attr:`is_worst_case`). This is a deliberate marker for worst-case time steps,
+        not an actual calendar year, and does not follow the reference year (see
+        :func:`~.tools.tools.get_reference_year`).
 
         """
 
@@ -1238,6 +1263,9 @@ class TimeSeries:
                 first level containing the technology as string and the second level
                 the weather cell ID as integer.
                 Index needs to be a :pandas:`pandas.DatetimeIndex<DatetimeIndex>`.
+                If indexed in a different year than the reference year, it is
+                relabelled to it with a warning, see
+                :func:`~.tools.tools.shift_to_reference_year`.
 
                 When importing a ding0 grid and/or using predefined scenarios
                 of the future generator park,
@@ -1264,12 +1292,21 @@ class TimeSeries:
             `ts_generators` is 'oedb' and new ding0 grids with geo-referenced LV grids
             are used.
 
+        Notes
+        -----
+        When `ts_generators` is a self-provided DataFrame and a timeindex is
+        already set on `edisgo_object`, its index must cover that timeindex -
+        a `ValueError` is raised naming any missing time steps, rather than
+        silently writing a partially-covering series. Not checked for the
+        `'oedb'` option, which is already scoped to the timeindex.
+
         """
         # in case time series from oedb are used, retrieve oedb time series
         if isinstance(ts_generators, str) and ts_generators == "oedb":
             if edisgo_object.legacy_grids is True:
                 ts_generators = timeseries_import.feedin_oedb_legacy(
-                    edisgo_object, timeindex=timeindex
+                    edisgo_object,
+                    timeindex=timeindex,
                 )
             else:
                 ts_generators = timeseries_import.feedin_oedb(
@@ -1279,6 +1316,18 @@ class TimeSeries:
             raise ValueError(
                 "'ts_generators' must either be a pandas DataFrame or 'oedb'."
             )
+        else:
+            # self-provided DataFrame - the oedb path above is already scoped
+            # to edisgo_object's timeindex by feedin_oedb/feedin_oedb_legacy
+            ts_generators = shift_to_reference_year(
+                edisgo_object, ts_generators, name="ts_generators"
+            )
+            if not edisgo_object.timeseries.timeindex.empty:
+                check_timeindex_coverage(
+                    edisgo_object.timeseries.timeindex,
+                    "fluctuating generators",
+                    ts_generators,
+                )
 
         # set generator_names if None
         if generator_names is None:
@@ -1361,9 +1410,25 @@ class TimeSeries:
             'other', all dispatchable generators in the network (i.e. all but solar and
             wind generators) are used.
 
+        Notes
+        -----
+        If a timeindex is already set on `edisgo_object`, `ts_generators`'
+        index must cover it - a `ValueError` is raised naming any missing
+        time steps, rather than silently writing a partially-covering
+        series.
+
         """
         if not isinstance(ts_generators, pd.DataFrame):
             raise ValueError("'ts_generators' must be a pandas DataFrame.")
+        ts_generators = shift_to_reference_year(
+            edisgo_object, ts_generators, name="ts_generators"
+        )
+        if not edisgo_object.timeseries.timeindex.empty:
+            check_timeindex_coverage(
+                edisgo_object.timeseries.timeindex,
+                "dispatchable generators",
+                ts_generators,
+            )
 
         # write to TimeSeriesRaw
         for col in ts_generators:
@@ -1431,7 +1496,9 @@ class TimeSeries:
 
                 See parameter `conventional_loads_ts` in
                 :func:`~.edisgo.EDisGo.set_time_series_active_power_predefined` for
-                more information.
+                more information. If indexed in a different year than the
+                reference year, it is relabelled to it with a warning, see
+                :func:`~.tools.tools.shift_to_reference_year`.
 
         load_names : list(str)
             Defines for which conventional loads to use sector-specific time series.
@@ -1443,6 +1510,14 @@ class TimeSeries:
             is only used in case `ts_loads` is 'demandlib'. See parameter `timeindex`
             in :func:`edisgo.io.timeseries_import.load_time_series_demandlib` for
             more information.
+
+        Notes
+        -----
+        When `ts_loads` is a self-provided DataFrame and a timeindex is
+        already set on `edisgo_object`, its index must cover that timeindex -
+        a `ValueError` is raised naming any missing time steps, rather than
+        silently writing a partially-covering series. Not checked for the
+        `'demandlib'` option, which is already scoped to the timeindex.
 
         """
         # in case time series from demandlib are used, retrieve demandlib time series
@@ -1457,6 +1532,14 @@ class TimeSeries:
         elif ts_loads.empty:
             logger.warning("The profile you entered is empty. Method is skipped.")
             return
+        else:
+            # self-provided DataFrame - the demandlib path above is already
+            # scoped to edisgo_object's timeindex by load_time_series_demandlib
+            ts_loads = shift_to_reference_year(edisgo_object, ts_loads, name="ts_loads")
+            if not edisgo_object.timeseries.timeindex.empty:
+                check_timeindex_coverage(
+                    edisgo_object.timeseries.timeindex, "conventional loads", ts_loads
+                )
 
         # write to TimeSeriesRaw
         for col in ts_loads:
@@ -1520,12 +1603,24 @@ class TimeSeries:
             If None, all charging points of use cases for which use-case-specific time
             series are provided are used.
 
+        Notes
+        -----
+        If a timeindex is already set on `edisgo_object`, `ts_loads`' index
+        must cover that timeindex - a `ValueError` is raised naming any
+        missing time steps, rather than silently writing a
+        partially-covering series.
+
         """
         if not isinstance(ts_loads, pd.DataFrame):
             raise ValueError("'ts_loads' must be a pandas DataFrame.")
         elif ts_loads.empty:
             logger.warning("The profile you entered is empty. Method is skipped.")
             return
+        ts_loads = shift_to_reference_year(edisgo_object, ts_loads, name="ts_loads")
+        if not edisgo_object.timeseries.timeindex.empty:
+            check_timeindex_coverage(
+                edisgo_object.timeseries.timeindex, "charging points", ts_loads
+            )
 
         # write to TimeSeriesRaw
         for col in ts_loads:
@@ -2266,24 +2361,34 @@ class TimeSeries:
             )
             return
 
-        freq_orig = self.timeindex[1] - self.timeindex[0]
+        freq_orig = (self.timeindex[1:] - self.timeindex[:-1]).min()
 
         resample(self, freq_orig, method, freq)
 
-        # create new index
-        if pd.Timedelta(freq) < freq_orig:  # up-sampling
-            index = pd.date_range(
-                self.timeindex[0],
-                self.timeindex[-1] + freq_orig,
-                freq=freq,
-                inclusive="left",
-            )
-        else:  # down-sampling
-            index = pd.date_range(
-                self.timeindex[0],
-                self.timeindex[-1],
-                freq=freq,
-            )
+        # Build the new index per contiguous run of the time index, like the
+        # data above, so gaps in the time index (e.g. two separate weeks) are
+        # kept.
+        freq_td = pd.Timedelta(freq)
+        new_indices = []
+        for run in split_into_contiguous_runs(
+            pd.DataFrame(index=self.timeindex), freq_orig
+        ):
+            if freq_td < freq_orig:  # up-sampling
+                new_indices.append(
+                    pd.date_range(
+                        run.index[0],
+                        run.index[-1] + freq_orig,
+                        freq=freq,
+                        inclusive="left",
+                    )
+                )
+            else:  # down-sampling
+                new_indices.append(
+                    pd.date_range(run.index[0], run.index[-1], freq=freq)
+                )
+        index = new_indices[0]
+        for other in new_indices[1:]:
+            index = index.union(other)
 
         # set new timeindex
         self._timeindex = index

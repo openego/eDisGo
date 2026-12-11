@@ -61,7 +61,10 @@ class HeatStorage:
     e : :pandas:`pandas.DataFrame<DataFrame>`
         State of energy of the thermal storage in MWh.
     p_slack : :pandas:`pandas.DataFrame<DataFrame>`
-        Slack power used when the heat demand cannot be met, in MW.
+        Heat balance slack ``phss`` in MW: surplus heat the heat pump produces
+        beyond the heat demand and the storage charging. The columns are the heat
+        pump names. Non-zero values are logged as a warning, see
+        :func:`~.io.powermodels_io.from_powermodels`.
 
     """
 
@@ -120,7 +123,10 @@ class GridSlacks:
     hp_load_shedding : :pandas:`pandas.DataFrame<DataFrame>`
         Shed heat-pump demand in MW.
     hp_operation_slack : :pandas:`pandas.DataFrame<DataFrame>`
-        Slack on the heat-pump operation constraints in MW.
+        Heat balance slack ``phps2`` in MW: electrical power that covers heat demand
+        without being drawn from the grid. Set in every ``opf_version``. Non-zero
+        values are logged as a warning, see
+        :func:`~.io.powermodels_io.from_powermodels`.
 
     """
 
@@ -171,7 +177,8 @@ class OPFResults:
         Slacks on the requirements handed down from the overlying (HV) grid
         (``opf_version`` 3 and 4).
     grid_slacks_t : :class:`~.opf.results.opf_result_class.GridSlacks`
-        Grid slack variables (curtailment and load shedding).
+        Slack variables (curtailment, load shedding and the heat pump operation
+        slack).
     overlying_grid : :pandas:`pandas.DataFrame<DataFrame>`
         Aggregated exchange with the overlying grid.
     battery_storage_t : :class:`~.opf.results.opf_result_class.BatteryStorage`
@@ -181,8 +188,12 @@ class OPFResults:
         several disconnected time intervals (see the ``optimize`` pipeline task,
         which splits a non-contiguous time index — e.g. from automatic timestep
         selection — into independent optimizations). Each entry has keys
-        ``start``, ``end``, ``status``, ``solver`` and ``solution_time``. Empty
-        for a single contiguous optimization.
+        ``start``, ``end``, ``status``, ``solver``, ``solution_time`` and
+        ``error``. ``status`` is the termination status of the solver, also if it
+        found no solution (e.g. ``INFEASIBLE`` or ``NUMERICAL_ERROR``), or
+        ``process_failed`` if the Julia process failed. ``error`` is None for a
+        solved interval and the error message otherwise. Empty for a single
+        contiguous optimization.
 
     """
 

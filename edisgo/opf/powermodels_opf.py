@@ -13,6 +13,7 @@ import copy
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 
@@ -22,6 +23,7 @@ import pandas as pd
 from edisgo.flex_opt import exceptions
 from edisgo.io.powermodels_io import from_powermodels
 from edisgo.network.topology import Topology
+from edisgo.tools.tools import reduce_timeseries_data_to_given_timeindex
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,43 @@ _OPF_NESTED_TIME_FRAMES = (
     "grid_slacks_t",
     "battery_storage_t",
 )
+
+
+def _narrow_flex_inputs(edisgo_obj, interval):
+    """
+    Narrow the flexibility input time series to one interval of a split OPF.
+
+    :func:`~.edisgo.EDisGo.set_timeindex` only assigns
+    :attr:`~.network.timeseries.TimeSeries.timeindex`; it does not touch the
+    :class:`~.network.overlying_grid.OverlyingGrid`,
+    :class:`~.network.dsm.DSM`, :class:`~.network.heat.HeatPump` and
+    :class:`~.network.electromobility.Electromobility` containers, whose time
+    series each carry their own DatetimeIndex. ``to_powermodels`` reads those
+    containers raw — unlike the grid side, which goes through ``to_pypsa`` and
+    therefore follows the active time index — so on a narrowed index the two
+    diverge and the flexibility inputs are read positionally off the wider
+    index. Narrow them here so every reader sees the interval's own values.
+
+    ``timeseries=False``: the :class:`~.network.timeseries.TimeSeries`
+    active-power frames accumulate each interval's OPF results via ``.loc``
+    (see :func:`_pm_optimize_multi`), so slicing them per interval would drop
+    the results of the intervals solved so far.
+
+    This is destructive — the caller is responsible for restoring the full
+    reduced index from a snapshot before narrowing to the next interval.
+
+    Parameters
+    ----------
+    edisgo_obj : :class:`~.EDisGo`
+    interval : :pandas:`pandas.DatetimeIndex<DatetimeIndex>`
+        Contiguous time index of the interval to narrow to.
+
+    """
+    reduce_timeseries_data_to_given_timeindex(
+        edisgo_obj,
+        interval,
+        timeseries=False,
+    )
 
 
 def _with_freq(index):
@@ -151,6 +190,7 @@ def pm_optimize(
     method: str = "soc",
     warm_start: bool = False,
     silence_moi: bool = False,
+    threads: int = 8,
 ) -> None:
     """
     Run OPF for the edisgo object and write results back to it.
@@ -165,14 +205,20 @@ def pm_optimize(
     * the detailed ``edisgo.opf_results`` frames are merged by time index;
     * a per-interval solve report is stored in
       ``edisgo.opf_results.interval_results``;
-    * if any interval was infeasible, an
-      :class:`~.flex_opt.exceptions.InfeasibleModelError` is raised after the
-      feasible intervals' results have been stored.
+    * if the OPF failed for any interval, an exception is raised after the
+      results of the solved intervals have been stored:
+      :class:`~.flex_opt.exceptions.OPFProcessError` if the Julia process failed
+      for at least one interval, otherwise
+      :class:`~.flex_opt.exceptions.InfeasibleModelError`. The status of each
+      interval is in ``interval_results``.
 
     The overlying-grid SOC attributes and reactive-power time series (which
     ``to_powermodels`` / ``from_powermodels`` mutate or replace on the current
     interval) are snapshotted and restored pristine before each interval so a
-    later interval sees intact input. Parameters are as for
+    later interval sees intact input. The same snapshot covers the overlying-grid,
+    DSM, heat-pump and electromobility time series, which
+    :func:`_narrow_flex_inputs` narrows to the interval before each solve — see
+    there for why ``set_timeindex`` alone is not enough. Parameters are as for
     :func:`_pm_optimize_single`.
     """
     opf_kwargs = dict(
@@ -185,6 +231,7 @@ def pm_optimize(
         method=method,
         warm_start=warm_start,
         silence_moi=silence_moi,
+        threads=threads,
     )
 
     intervals = _contiguous_intervals(edisgo_obj.timeseries.timeindex)
@@ -207,6 +254,10 @@ def pm_optimize(
     #  * overlying-grid SOC attributes are rewritten in place by to_powermodels;
     #  * the reactive-power time series are fully REPLACED (not .loc-updated) by
     #    the set_time_series_reactive_power_control() call inside from_powermodels.
+    #  * the overlying-grid, DSM, heat-pump and electromobility time series are
+    #    narrowed to the current interval below (see _narrow_flex_inputs), which
+    #    is destructive — they must be restored from the full reduced index
+    #    before the next interval narrows them again.
     # Reactive power was set on the full reduced index before this call; restore
     # this input pristine before each interval. Active-power frames are NOT
     # restored — they accumulate each interval's OPF results via .loc.
@@ -221,6 +272,21 @@ def pm_optimize(
         attr: copy.deepcopy(getattr(edisgo_obj.timeseries, attr, None))
         for attr in reactive_attrs
     }
+    dsm_snapshot = {
+        attr: copy.deepcopy(getattr(edisgo_obj.dsm, attr))
+        for attr in edisgo_obj.dsm._attributes
+    }
+    heat_pump_snapshot = {
+        attr: copy.deepcopy(getattr(edisgo_obj.heat_pump, attr))
+        for attr in edisgo_obj.heat_pump._timeseries_attributes
+    }
+    emob_snapshot = copy.deepcopy(edisgo_obj.electromobility.flexibility_bands)
+    # initial_soc_df is not a declared Electromobility attribute — it only exists
+    # once reduce_timeseries_data_to_given_timeindex has run. Snapshot it only if
+    # it is there, and drop it again on restore if it was not.
+    emob_soc_snapshot = copy.deepcopy(
+        getattr(edisgo_obj.electromobility, "initial_soc_df", None)
+    )
 
     def _restore_pristine_inputs():
         for attr, value in og_snapshot.items():
@@ -228,6 +294,15 @@ def pm_optimize(
         for attr, value in reactive_snapshot.items():
             if value is not None:
                 setattr(edisgo_obj.timeseries, attr, copy.deepcopy(value))
+        for attr, value in dsm_snapshot.items():
+            setattr(edisgo_obj.dsm, attr, copy.deepcopy(value))
+        for attr, value in heat_pump_snapshot.items():
+            setattr(edisgo_obj.heat_pump, attr, copy.deepcopy(value))
+        edisgo_obj.electromobility.flexibility_bands = copy.deepcopy(emob_snapshot)
+        if emob_soc_snapshot is not None:
+            edisgo_obj.electromobility.initial_soc_df = copy.deepcopy(emob_soc_snapshot)
+        elif hasattr(edisgo_obj.electromobility, "initial_soc_df"):
+            del edisgo_obj.electromobility.initial_soc_df
 
     # Pre-allocate the storage active-power schedule over the FULL reduced index
     # so from_powermodels .loc-accumulates each interval's storage result instead
@@ -245,12 +320,14 @@ def pm_optimize(
         for interval in intervals:
             _restore_pristine_inputs()
             edisgo_obj.set_timeindex(interval)
+            _narrow_flex_inputs(edisgo_obj, interval)
             entry = {
                 "start": interval[0],
                 "end": interval[-1],
                 "status": None,
                 "solver": None,
                 "solution_time": None,
+                "error": None,
             }
             try:
                 _pm_optimize_single(edisgo_obj, **opf_kwargs)
@@ -258,11 +335,19 @@ def pm_optimize(
                 entry["solver"] = edisgo_obj.opf_results.solver
                 entry["solution_time"] = edisgo_obj.opf_results.solution_time
                 snapshots.append(_snapshot_opf_time_frames(edisgo_obj.opf_results))
-            except exceptions.InfeasibleModelError:
-                entry["status"] = "infeasible"
+            except exceptions.InfeasibleModelError as e:
+                entry["status"] = e.status or "infeasible"
+                entry["error"] = e.message
                 logger.warning(
-                    f"pm_optimize: OPF infeasible for interval "
-                    f"{interval[0]}..{interval[-1]}."
+                    f"pm_optimize: OPF found no solution for interval "
+                    f"{interval[0]}..{interval[-1]}: {e.message}"
+                )
+            except exceptions.OPFProcessError as e:
+                entry["status"] = "process_failed"
+                entry["error"] = e.message
+                logger.warning(
+                    f"pm_optimize: OPF process failed for interval "
+                    f"{interval[0]}..{interval[-1]}: {e.message}"
                 )
             report.append(entry)
     finally:
@@ -279,17 +364,49 @@ def pm_optimize(
     edisgo_obj.opf_results.solution_time = (
         sum(solution_times) if solution_times else None
     )
-    statuses = [e["status"] for e in report]
-    infeasible = [e for e in report if e["status"] == "infeasible"]
-    edisgo_obj.opf_results.status = (
-        "infeasible" if infeasible else (statuses[0] if statuses else None)
-    )
-    if infeasible:
-        raise exceptions.InfeasibleModelError(
-            f"OPF infeasible for {len(infeasible)} of {len(intervals)} time "
-            f"intervals; see edisgo.opf_results.interval_results. Results for "
-            f"feasible intervals have been stored."
+    failed = [e for e in report if e["error"] is not None]
+    edisgo_obj.opf_results.status = (failed or report)[0]["status"]
+    if failed:
+        reasons = "; ".join(f"{e['start']}..{e['end']}: {e['status']}" for e in failed)
+        msg = (
+            f"OPF failed for {len(failed)} of {len(intervals)} time intervals "
+            f"({reasons}); see edisgo.opf_results.interval_results. Results for "
+            f"the solved intervals have been stored."
         )
+        if any(e["status"] == "process_failed" for e in failed):
+            raise exceptions.OPFProcessError(msg)
+        raise exceptions.InfeasibleModelError(msg)
+
+
+def _julia_exit_message(returncode: int) -> str:
+    """
+    Describe a non-zero return code of the Julia process.
+
+    Parameters
+    ----------
+    returncode : int
+        Return code as given by :attr:`subprocess.Popen.returncode`. A negative
+        value ``-N`` means that the process was killed by signal ``N``.
+
+    Returns
+    -------
+    str
+        Message for :class:`~.flex_opt.exceptions.OPFProcessError`.
+
+    """
+    if returncode >= 0:
+        return (
+            f"Julia process failed with return code {returncode}. The Julia "
+            f"error is printed above."
+        )
+    try:
+        name = signal.Signals(-returncode).name
+    except ValueError:
+        name = f"signal {-returncode}"
+    msg = f"Julia process was killed by {name} (return code {returncode})."
+    if -returncode == getattr(signal, "SIGKILL", None):
+        msg += " This usually means that it ran out of memory."
+    return msg
 
 
 def _pm_optimize_single(
@@ -303,6 +420,7 @@ def _pm_optimize_single(
     method: str = "soc",
     warm_start: bool = False,
     silence_moi: bool = False,
+    threads: int = 8,
 ) -> None:
     """
     Run a single-interval OPF for the edisgo object in a julia subprocess and
@@ -343,11 +461,14 @@ def _pm_optimize_single(
         * 2
             * Objective: minimize line losses and grid related slacks
         * 3
-            * Additional constraints: high voltage requirements
+            * Additional constraints: high voltage requirements, including
+              curtailment of fluctuating generators by at most the requested
+              amount (a shortfall is penalised)
             * Lifted constraints: grid restrictions
             * Objective: minimize line losses, maximal line loading and HV slacks
         * 4
-            * Additional constraints: high voltage requirements
+            * Additional constraints: high voltage requirements (curtailment may
+              exceed the request where the grid limits need it)
             * Objective: minimize line losses, HV slacks and grid related slacks
 
         Must be one of [1, 2, 3, 4].
@@ -372,6 +493,11 @@ def _pm_optimize_single(
         hence there will be no logging coming from julia subprocess in python
         process.
         Default: False.
+    threads : int
+        Number of threads Gurobi may use for the SOC model (Gurobi parameter
+        ``Threads``). 0 lets Gurobi use all cores of the machine, which slows down
+        other processes on shared machines and parallel runs of several grids.
+        Default: 8.
     save_heat_storage : bool
         Indicates whether to save results of heat storage variables from the
         optimization to eDisGo object.
@@ -385,6 +511,15 @@ def _pm_optimize_single(
         chosen opf_version, different slacks are used. For more information see
         :func:`edisgo.io.powermodels_io.from_powermodels`.
         Default: True.
+
+    Raises
+    ------
+    :class:`~.flex_opt.exceptions.InfeasibleModelError`
+        If the solver found no solution. Its ``status`` attribute holds the
+        termination status of the solver.
+    :class:`~.flex_opt.exceptions.OPFProcessError`
+        If the Julia process failed, was killed or returned no results. Its
+        ``returncode`` attribute holds the return code of the process.
 
     """
     Topology.find_meshes(edisgo_obj)
@@ -418,6 +553,7 @@ def _pm_optimize_single(
             method,
             str(silence_moi),
             str(warm_start),
+            str(threads),
         ],
         stdin=subprocess.PIPE,
         text=True,
@@ -425,15 +561,24 @@ def _pm_optimize_single(
     )
     julia_process.stdin.write(json_str)
     julia_process.stdin.close()
+    result_received = False
     while True:
         out = julia_process.stdout.readline()
         if out == "" and julia_process.poll() is not None:
-            if julia_process.poll() == 0:
-                logger.info("Julia process was successful.")
-            else:
-                raise exceptions.InfeasibleModelError("Julia process failed!")
+            returncode = julia_process.returncode
+            if returncode != 0:
+                raise exceptions.OPFProcessError(
+                    _julia_exit_message(returncode), returncode=returncode
+                )
+            if not result_received:
+                raise exceptions.OPFProcessError(
+                    "Julia process exited without returning OPF results.",
+                    returncode=returncode,
+                )
+            logger.info("Julia process was successful.")
             break
         if out.rstrip().startswith('{"name"'):
+            result_received = True
             pm_opf = json.loads(out)
             # write results to edisgo object
             from_powermodels(

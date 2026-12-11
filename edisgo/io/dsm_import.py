@@ -54,14 +54,13 @@ def oedb(
     engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
         Database engine.
     timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>` or None
-        Specifies time steps for which to return data. Leap years can currently
-        not be handled. In case the given timeindex contains a leap year, the data will
-        be indexed using the default year (2035 in case of the 'eGon2035' and to 2045
-        in case of the 'eGon100RE' scenario) and returned for the whole year.
+        Specifies time steps for which to return data.
         If no timeindex is provided, the timeindex set in
-        :py:attr:`~.network.timeseries.TimeSeries.timeindex` is used.
-        If :py:attr:`~.network.timeseries.TimeSeries.timeindex` is not set, the data
-        is indexed using the default year and returned for the whole year.
+        :py:attr:`~.network.timeseries.TimeSeries.timeindex` is used. If that is
+        not set either, the time index to use is determined by
+        :func:`~.io.timeseries_import._timeindex_helper_func`, setting
+        :py:attr:`~.network.timeseries.TimeSeries.timeindex` to the configured
+        reference year (see :func:`~.tools.tools.get_reference_year`).
 
     Returns
     --------
@@ -73,6 +72,8 @@ def oedb(
         associated with as in index of :attr:`~.network.topology.Topology.loads_df`.
 
     """
+    tools.validate_scenario(scenario)
+
     # get CTS and industrial DSM profiles
     dsm_cts = get_profile_cts(edisgo_obj, scenario, engine)
     ind_loads = edisgo_obj.topology.loads_df[
@@ -91,12 +92,7 @@ def oedb(
         .set_index("building_id")
         .iloc[:, 0]
     )
-    timeindex, timeindex_full = _timeindex_helper_func(
-        edisgo_obj,
-        timeindex,
-        default_year=tools.get_year_based_on_scenario(scenario),
-        allow_leap_year=False,
-    )
+    timeindex, timeindex_full = _timeindex_helper_func(edisgo_obj, timeindex)
     dsm_ind_cts = {}
     for dsm_profile in ["e_min", "e_max", "p_min", "p_max"]:
         dsm_ind[dsm_profile].rename(columns=rename_series, inplace=True)
@@ -137,6 +133,12 @@ def get_profiles_per_industrial_load(
 
     """
 
+    if len(load_ids) == 0:
+        return {
+            dsm_profile: pd.DataFrame()
+            for dsm_profile in ["e_min", "e_max", "p_min", "p_max"]
+        }
+
     config = Config()
     (
         sites_ind_dsm_ts,
@@ -153,10 +155,6 @@ def get_profiles_per_industrial_load(
     )
 
     dsm_dict = {}
-    if len(load_ids) == 0:
-        for dsm_profile in ["e_min", "e_max", "p_min", "p_max"]:
-            dsm_dict[dsm_profile] = pd.DataFrame()
-        return dsm_dict
     with session_scope_egon_data(engine) as session:
         query = session.query(
             egon_sites_ind_load_curves_individual_dsm_timeseries.site_id,
@@ -282,20 +280,26 @@ def get_profile_cts(
         (edisgo_obj.topology.loads_df.type == "conventional_load")
         & (edisgo_obj.topology.loads_df.sector == "cts")
     ]
-    if not dsm_dict["p_min"].empty:
-        if len(cts_loads) == 0:
-            raise ValueError("There is CTS DSM potential but no CTS loads.")
-        for dsm_ts in ["p_min", "p_max", "e_min", "e_max"]:
-            dsm_dict[dsm_ts] = pd.DataFrame(
-                data=(
-                    np.matmul(
-                        dsm_dict[dsm_ts].values, np.matrix(cts_loads["p_set"].values)
-                    )
-                    / cts_loads["p_set"].sum()
-                ),
-                index=dsm_dict[dsm_ts].index,
-                columns=cts_loads["p_set"].index,
-            )
+    return _distribute_dsm_profiles_to_cts_loads(dsm_dict, cts_loads)
+
+
+def _distribute_dsm_profiles_to_cts_loads(dsm_dict, cts_loads):
+    """Distribute aggregated CTS DSM profiles according to nominal load power."""
+
+    if dsm_dict["p_min"].empty:
+        return dsm_dict
+    if len(cts_loads) == 0:
+        raise ValueError("There is CTS DSM potential but no CTS loads.")
+
+    for dsm_ts in ["p_min", "p_max", "e_min", "e_max"]:
+        dsm_dict[dsm_ts] = pd.DataFrame(
+            data=(
+                np.matmul(dsm_dict[dsm_ts].values, np.matrix(cts_loads["p_set"].values))
+                / cts_loads["p_set"].sum()
+            ),
+            index=dsm_dict[dsm_ts].index,
+            columns=cts_loads["p_set"].index,
+        )
 
     return dsm_dict
 

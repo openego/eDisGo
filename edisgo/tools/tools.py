@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import warnings
 
 from hashlib import md5
 from math import pi, sqrt
@@ -26,11 +27,8 @@ from sqlalchemy.engine.base import Engine
 
 from edisgo.flex_opt import exceptions, q_control
 from edisgo.io.db import session_scope_egon_data, sql_grid_geom, sql_intersects
-from edisgo.tools import session_scope
+from edisgo.tools import legacy_oep_table, session_scope
 from edisgo.tools.config import Config
-
-if "READTHEDOCS" not in os.environ:
-    from egoio.db_tables import climate
 
 if TYPE_CHECKING:
     from edisgo import EDisGo
@@ -38,17 +36,174 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def align_series_to_timeindex(ts, timeindex, extra_step=False):
+def _not_feb_29(timeindex):
+    """
+    Returns a boolean mask that is False for all time steps on 29 February.
+
+    Parameters
+    ----------
+    timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>`
+
+    Returns
+    -------
+    :numpy:`numpy.ndarray`
+        Boolean mask with the same length as `timeindex`.
+
+    """
+    return ~((timeindex.month == 2) & (timeindex.day == 29))
+
+
+def shift_timeindex_to_year(timeindex, year):
+    """
+    Relabels a DatetimeIndex to a given target year, keeping each date.
+
+    Each time step keeps its month, day and time (1 March stays 1 March), only the
+    year is changed. Time steps on 29 February are dropped with a warning, so that
+    a year never has more than 365 days, also if `year` is a leap year.
+
+    Parameters
+    ----------
+    timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>`
+        Time index to relabel. Assumed to span a single calendar year.
+    year : int
+        Target year.
+
+    Returns
+    -------
+    :pandas:`pandas.DatetimeIndex<DatetimeIndex>`
+        `timeindex` relabelled to `year`. Empty if `timeindex` is empty.
+
+    """
+    keep = _not_feb_29(timeindex)
+    if not keep.all():
+        logger.warning(
+            f"Dropping {(~keep).sum()} time step(s) on 29 February from the time "
+            f"index, as time series are always indexed with 365 days."
+        )
+        timeindex = timeindex[keep]
+    if timeindex.empty:
+        return timeindex
+    return timeindex + pd.DateOffset(years=year - timeindex[0].year)
+
+
+def shift_timeindex_to_reference_year(edisgo_obj, timeindex):
+    """
+    Relabels a time index to the reference year, keeping each date.
+
+    See :func:`get_reference_year` for the reference year and
+    :func:`shift_timeindex_to_year` for how the index is relabelled. A warning is
+    logged in case the year of `timeindex` differs from the reference year. The
+    worst-case time index starting 1 January 1970 (see
+    :attr:`~.network.timeseries.TimeSeries.is_worst_case`) is returned unchanged.
+
+    Parameters
+    ----------
+    edisgo_obj : :class:`~.EDisGo`
+    timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>`
+        Time index to relabel.
+
+    Returns
+    -------
+    :pandas:`pandas.DatetimeIndex<DatetimeIndex>`
+        `timeindex` relabelled to the reference year.
+
+    Raises
+    ------
+    ValueError
+        If `timeindex` spans more than one calendar year or only contains time
+        steps on 29 February.
+
+    """
+    if timeindex.empty or timeindex[0].year == 1970:
+        return timeindex
+    years = timeindex.year.unique()
+    if len(years) > 1:
+        raise ValueError(
+            f"The given time index spans the years {', '.join(map(str, years))}. "
+            f"Time series are indexed by a single calendar year, the reference "
+            f"year, so a time index across the year boundary is not supported."
+        )
+    reference_year = get_reference_year(edisgo_obj)
+    if years[0] != reference_year:
+        logger.warning(
+            f"The given time index is set in year {years[0]}. It is relabelled to "
+            f"the reference year {reference_year} (see section 'timeindex' in the "
+            f"timeseries config), keeping each date."
+        )
+    elif _not_feb_29(timeindex).all():
+        return timeindex
+    shifted = shift_timeindex_to_year(timeindex, reference_year)
+    if shifted.empty:
+        raise ValueError(
+            "The given time index only contains time steps on 29 February, which "
+            "are always left out."
+        )
+    return shifted
+
+
+def shift_to_reference_year(edisgo_obj, ts, name=""):
+    """
+    Relabels the index of a time series to the reference year, keeping each date.
+
+    This is used for time series provided by the user, so that they are indexed
+    in the same year as all other time series. The year to relabel from is the
+    year most time steps of `ts` are in, so that data reaching into the previous
+    or next year is shifted as a whole. Time steps on 29 February are dropped
+    with a warning.
+
+    Parameters
+    ----------
+    edisgo_obj : :class:`~.EDisGo`
+    ts : :pandas:`pandas.Series<Series>` or :pandas:`pandas.DataFrame<DataFrame>`\
+        or None
+        Time series to relabel. Returned unchanged if ``None``, empty, not
+        indexed by a :pandas:`pandas.DatetimeIndex<DatetimeIndex>` or indexed by
+        the worst-case time index starting 1 January 1970.
+    name : str, optional
+        Name of `ts` to mention in the log warning. Default: "".
+
+    Returns
+    -------
+    Same type as `ts`
+        `ts` with its index relabelled to the reference year.
+
+    """
+    if (
+        ts is None
+        or ts.empty
+        or not isinstance(ts.index, pd.DatetimeIndex)
+        or ts.index[0].year == 1970
+    ):
+        return ts
+    reference_year = get_reference_year(edisgo_obj)
+    data_year = ts.index.year.value_counts().idxmax()
+    keep = _not_feb_29(ts.index)
+    if data_year == reference_year and keep.all():
+        return ts
+    if data_year != reference_year:
+        logger.warning(
+            f"The time index of {name} is set in year {data_year}. It is relabelled "
+            f"to the reference year {reference_year} (see section 'timeindex' in "
+            f"the timeseries config), keeping each date."
+        )
+    if not keep.all():
+        logger.warning(
+            f"Dropping {(~keep).sum()} time step(s) on 29 February from {name}, as "
+            f"time series are always indexed with 365 days."
+        )
+    ts = ts.loc[keep].copy()
+    ts.index = ts.index + pd.DateOffset(years=reference_year - data_year)
+    return ts
+
+
+def align_series_to_timeindex(ts, timeindex, extra_step=False, name=None):
     """
     Align a time series to a target time index, tolerating a year mismatch.
 
-    Data imported for the overlying grid (from CSV or eTraGo) may be indexed
-    in a different year than the EDisGo time index. This helper shifts the
-    series' index by whole years to match ``timeindex`` (using
-    :class:`pandas.DateOffset`, which — unlike ``Timestamp.replace(year=...)``
-    — does not raise on a Feb-29 timestamp when the target year is not a leap
-    year) and reindexes onto it. Missing steps become ``NaN`` rather than
-    raising a ``KeyError``.
+    In case the year of `ts` differs from the year of `timeindex`, the index of
+    `ts` is relabelled to the year of `timeindex`, keeping each date, and time
+    steps on 29 February are dropped beforehand. `ts` is then reindexed onto
+    `timeindex`. Missing steps become ``NaN`` rather than raising a ``KeyError``.
 
     Parameters
     ----------
@@ -64,6 +219,9 @@ def align_series_to_timeindex(ts, timeindex, extra_step=False):
         width is taken from ``timeindex.freq``, falling back to the spacing
         of the first two entries; if neither is available (single-entry
         index without freq) no extra step is added.
+    name : str or None, optional
+        Name of `ts`. If given, a warning is logged in case the years differ.
+        Default: None.
 
     Returns
     -------
@@ -75,7 +233,12 @@ def align_series_to_timeindex(ts, timeindex, extra_step=False):
         return ts
     year_diff = timeindex[0].year - ts.index[0].year
     if year_diff != 0:
-        ts = ts.copy()
+        if name is not None:
+            logger.warning(
+                f"Time series {name} is indexed in year {ts.index[0].year}, "
+                f"shifting to {timeindex[0].year} to match the target time index."
+            )
+        ts = ts.loc[_not_feb_29(ts.index)].copy()
         ts.index = ts.index + pd.DateOffset(years=year_diff)
     target = timeindex
     if extra_step:
@@ -85,6 +248,71 @@ def align_series_to_timeindex(ts, timeindex, extra_step=False):
         if freq is not None:
             target = timeindex.union([timeindex[-1] + freq])
     return ts.reindex(target)
+
+
+def align_to_edisgo_timeindex(edisgo_obj, ts, name="", extra_step=False):
+    """
+    Align a time series to `edisgo_obj`'s time index, with a warning.
+
+    If :py:attr:`~.network.timeseries.TimeSeries.timeindex` is set, `ts` is
+    aligned to it, see :func:`align_series_to_timeindex`. Otherwise `ts` is only
+    relabelled to the reference year, see :func:`shift_to_reference_year`.
+
+    Parameters
+    ----------
+    edisgo_obj : :class:`~.EDisGo`
+    ts : :pandas:`pandas.Series<Series>` or :pandas:`pandas.DataFrame<DataFrame>`\
+        or None
+        The time series to align.
+    name : str, optional
+        Name of `ts` to mention in the log warning in case of a year mismatch.
+        Default: "".
+    extra_step : bool, optional
+        See parameter `extra_step` in :func:`align_series_to_timeindex`.
+        Default: False.
+
+    Returns
+    -------
+    Same type as `ts`
+        Aligned `ts`.
+
+    """
+    if edisgo_obj.timeseries.timeindex.empty:
+        return shift_to_reference_year(edisgo_obj, ts, name=name)
+    return align_series_to_timeindex(
+        ts, edisgo_obj.timeseries.timeindex, extra_step=extra_step, name=name
+    )
+
+
+def check_timeindex_coverage(timeindex, name, df):
+    """
+    Raises ``ValueError`` if `df` has columns but is missing data for a time
+    step in `timeindex`.
+
+    Used to check that time series provided by the user cover the time index
+    before they are written. A DataFrame without columns is not checked, as
+    nothing is written.
+
+    Parameters
+    ----------
+    timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>`
+        Time index the data has to cover.
+    name : str
+        Name of the time series used in the error message.
+    df : :pandas:`pandas.DataFrame<DataFrame>` or None
+        DataFrame to check. Not checked if None or without columns.
+
+    """
+    if df is None or df.shape[1] == 0:
+        return
+    missing = timeindex.difference(df.index)
+    if len(missing) > 0:
+        raise ValueError(
+            f"The {name} time series miss {len(missing)} of {len(timeindex)} time "
+            f"steps of the time index (first {missing[0]}, last {missing[-1]}). "
+            f"Provide data for these time steps or adapt the time index with "
+            f"EDisGo.set_timeindex."
+        )
 
 
 def select_worstcase_snapshots(edisgo_obj):
@@ -799,6 +1027,7 @@ def get_weather_cells_intersecting_with_grid_district(
     edisgo_obj : :class:`~.EDisGo`
     engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
         Database engine. Only needed when using new egon_data data.
+        Ignored for legacy grids, which use the legacy database connection.
 
     Returns
     -------
@@ -811,7 +1040,7 @@ def get_weather_cells_intersecting_with_grid_district(
     srid = edisgo_obj.topology.grid_district["srid"]
 
     if edisgo_obj.legacy_grids is True:
-        table = climate.Cosmoclmgrid
+        table = legacy_oep_table("climate", "cosmoclmgrid")
         with session_scope() as session:
             query = session.query(
                 table.gid,
@@ -1066,32 +1295,64 @@ def aggregate_district_heating_components(edisgo_obj, feedin_district_heating=No
             ]
             # in case there is more than 1 PtH unit, get name of heat pump, otherwise
             # get name of single PtH unit
-            if len(district_hps) > 1:
+            central_hps = district_hps[district_hps.sector == "district_heating"]
+            central_rhs = district_hps[
+                district_hps.sector == "district_heating_resistive_heater"
+            ]
+            if len(district_hps) > 1 and not central_hps.empty:
                 # district heat pump component
-                district_hp = district_hps[
-                    district_hps.sector == "district_heating"
-                ].index[0]
+                district_hp = central_hps.index[0]
             else:
+                # Either a single unit, or several units none of which is a heat
+                # pump -- central heat pumps and central resistive heaters are
+                # imported by independent queries, and a resistive heater that
+                # cannot be attached to a heat pump is integrated on its own
+                # (see io.heat_pump_import), so an area can hold resistive
+                # heaters only. Fall back to the first unit, which is what the
+                # single-unit case does as well.
                 district_hp = district_hps.index[0]
 
             # reduce demand by feedin from other sources (e.g. solarthermal, geothermal)
             if not feedin_district_heating.empty:
                 if str(int(district)) in feedin_district_heating.columns:
-                    edisgo_obj.heat_pump.heat_demand_df[district_hp] = (
+                    remaining_demand = (
                         edisgo_obj.heat_pump.heat_demand_df[district_hp]
                         - feedin_district_heating[str(int(district))]
                     )
+                    # The remaining demand is negative in a time step where the
+                    # other heat sources deliver more than the network needs, e.g.
+                    # while a thermal storage of the area charges. It is kept, so
+                    # that the optimisation can put this heat into the thermal
+                    # storage of the unit. The operating strategy switches the unit
+                    # off in these time steps instead of turning it into a
+                    # generator.
+                    if (remaining_demand < 0).any():
+                        logger.warning(
+                            f"Feed-in from other heat supply sources exceeds the heat "
+                            f"demand of district heating grid {district} in "
+                            f"{int((remaining_demand < 0).sum())} time step(s). The "
+                            f"remaining heat demand is negative there, so a thermal "
+                            f"storage at {district_hp} has to take up that heat."
+                        )
+                    edisgo_obj.heat_pump.heat_demand_df[district_hp] = remaining_demand
                 else:
                     logger.info(
                         f"There are no other heat supply sources in district heating "
                         f"grid {district}."
                     )
 
-            if len(district_hps) > 1:
+            if len(district_hps) > 1 and (central_hps.empty or central_rhs.empty):
+                logger.warning(
+                    f"District heating grid {district} holds "
+                    f"{len(district_hps)} power-to-heat units but not one of each "
+                    f"type (heat pump / resistive heater), so they cannot be "
+                    f"merged into a single component. Sectors present: "
+                    f"{sorted(district_hps.sector.unique())}."
+                )
+
+            if len(district_hps) > 1 and not (central_hps.empty or central_rhs.empty):
                 # get name of resistive heater component
-                district_rh = district_hps[
-                    district_hps.sector == "district_heating_resistive_heater"
-                ].index[0]
+                district_rh = central_rhs.index[0]
                 # calculate rated power of aggregated component
                 new_p_set = edisgo_obj.topology.loads_df.loc[
                     district_hps.index
@@ -1102,9 +1363,10 @@ def aggregate_district_heating_components(edisgo_obj, feedin_district_heating=No
                 ).clip(lower=0)
                 hp_p_set = edisgo_obj.topology.loads_df.at[district_hp, "p_set"]
                 if (el_demand > hp_p_set).any():
-                    # calculate COP by weighted COP of single components
-                    # (weighted by their contribution to cover heat demand)
-                    # determine percentage of contribution per component
+                    # Share of the heat demand each component covers. The heat pump
+                    # runs up to its rated power, the resistive heater covers the
+                    # rest; dividing both by el_demand gives shares of the heat,
+                    # because el_demand is heat demand over a single COP.
                     df = pd.concat(
                         [
                             (el_demand.clip(upper=hp_p_set) / el_demand)
@@ -1116,8 +1378,15 @@ def aggregate_district_heating_components(edisgo_obj, feedin_district_heating=No
                         ],
                         axis=1,
                     )
-                    new_cop = (
-                        edisgo_obj.heat_pump.cop_df[district_hps.index] * df
+                    # The aggregated COP has to reproduce the electricity demand of
+                    # the two components for the combined heat demand Q:
+                    #     Q / COP_agg = Q_hp / COP_hp + Q_rh / COP_rh
+                    # Dividing by Q makes 1 / COP_agg the heat-share-weighted mean of
+                    # the reciprocals, i.e. the harmonic mean -- not the arithmetic
+                    # mean of the COPs, which is always the larger of the two and
+                    # therefore always understates the electricity demand.
+                    new_cop = 1 / (
+                        df / edisgo_obj.heat_pump.cop_df[district_hps.index]
                     ).sum(axis=1)
                 else:
                     new_cop = edisgo_obj.heat_pump.cop_df[district_hp]
@@ -1206,7 +1475,13 @@ def reduce_timeseries_data_to_given_timeindex(
         Indicates whether timeseries in :class:`~.network.overlying_grid.OverlyingGrid`
         are reduced to given time index. Default: True.
 
+    Notes
+    -----
+    `timeindex` is relabelled to the reference year first, see
+    :func:`shift_timeindex_to_reference_year`.
+
     """
+    timeindex = shift_timeindex_to_reference_year(edisgo_obj, timeindex)
     # get frequency from time index data or default frequency
     try:
         frequency = timeindex[1] - timeindex[0]
@@ -1333,6 +1608,47 @@ def reduce_timeseries_data_to_given_timeindex(
                     )
 
 
+def split_into_contiguous_runs(df, freq_orig):
+    """
+    Splits a DataFrame with a (possibly gapped) `DatetimeIndex` into its
+    maximal contiguous runs.
+
+    A run boundary is any gap between consecutive index entries larger than
+    `freq_orig`. :func:`resample` resamples each run on its own, as pandas'
+    `.resample()` would fill a gap in the time index (e.g. two separate weeks)
+    with resampled data.
+
+    Parameters
+    ----------
+    df : :pandas:`pandas.DataFrame<DataFrame>`
+        DataFrame with a :pandas:`pandas.DatetimeIndex<DatetimeIndex>`.
+        Assumed non-empty and sorted.
+    freq_orig : :pandas:`pandas.Timedelta<Timedelta>`
+        Frequency of the original time series data. Any gap larger than this
+        is treated as a run boundary.
+
+    Returns
+    -------
+    list(:pandas:`pandas.DataFrame<DataFrame>`)
+        The contiguous runs, in order. A continuous `df` returns a
+        single-element list containing `df` itself unchanged.
+
+    """
+    if len(df.index) < 2:
+        return [df]
+    gaps = df.index.to_series().diff().iloc[1:]
+    run_boundaries = np.flatnonzero((gaps > freq_orig).to_numpy()) + 1
+    if len(run_boundaries) == 0:
+        return [df]
+    return [
+        df.iloc[start:end]
+        for start, end in zip(
+            [0, *run_boundaries.tolist()],
+            [*run_boundaries.tolist(), len(df.index)],
+        )
+    ]
+
+
 def resample(
     object,
     freq_orig,
@@ -1362,58 +1678,46 @@ def resample(
         List of attributes to resample. Per default, all attributes specified in
         respective object's `_attributes` are resampled.
 
+    Notes
+    -----
+    A time index with gaps (e.g. two separate weeks) is resampled per
+    contiguous run (see :func:`split_into_contiguous_runs`), so the gaps are
+    kept.
+
     """
     if attr_to_resample is None:
         attr_to_resample = object._attributes
+    freq_orig = pd.Timedelta(freq_orig)
+    freq = pd.Timedelta(freq) if not isinstance(freq, pd.Timedelta) else freq
+    up_sampling = freq < freq_orig
 
-    # add time step at the end of the time series in case of up-sampling so that
-    # last time interval in the original time series is still included
-    df_dict = {}
+    if up_sampling and method not in ("interpolate", "ffill", "bfill"):
+        raise NotImplementedError(f"Resampling method {method} is not implemented.")
+
     for attr in attr_to_resample:
-        if not getattr(object, attr).empty:
-            df_dict[attr] = getattr(object, attr)
-            if pd.Timedelta(freq) < freq_orig:  # up-sampling
-                new_dates = pd.DatetimeIndex([df_dict[attr].index[-1] + freq_orig])
-            else:  # down-sampling
-                new_dates = pd.DatetimeIndex([df_dict[attr].index[-1]])
-            df_dict[attr] = (
-                df_dict[attr]
-                .reindex(df_dict[attr].index.union(new_dates).unique().sort_values())
-                .ffill()
-            )
+        df = getattr(object, attr)
+        if df.empty:
+            continue
 
-    # resample time series
-    if pd.Timedelta(freq) < freq_orig:  # up-sampling
-        if method == "interpolate":
-            for attr in df_dict.keys():
-                setattr(
-                    object,
-                    attr,
-                    df_dict[attr].resample(freq, closed="left").interpolate().iloc[:-1],
-                )
-        elif method == "ffill":
-            for attr in df_dict.keys():
-                setattr(
-                    object,
-                    attr,
-                    df_dict[attr].resample(freq, closed="left").ffill().iloc[:-1],
-                )
-        elif method == "bfill":
-            for attr in df_dict.keys():
-                setattr(
-                    object,
-                    attr,
-                    df_dict[attr].resample(freq, closed="left").bfill().iloc[:-1],
-                )
-        else:
-            raise NotImplementedError(f"Resampling method {method} is not implemented.")
-    else:  # down-sampling
-        for attr in df_dict.keys():
-            setattr(
-                object,
-                attr,
-                df_dict[attr].resample(freq).mean(),
-            )
+        resampled_runs = []
+        for run in split_into_contiguous_runs(df, freq_orig):
+            # add time step at the end of the run in case of up-sampling so
+            # that the last time interval in the run is still included
+            if up_sampling:
+                new_dates = pd.DatetimeIndex([run.index[-1] + freq_orig])
+            else:
+                new_dates = pd.DatetimeIndex([run.index[-1]])
+            run = run.reindex(run.index.union(new_dates).unique().sort_values()).ffill()
+
+            if up_sampling:
+                resampled = getattr(run.resample(freq, closed="left"), method)().iloc[
+                    :-1
+                ]
+            else:
+                resampled = run.resample(freq).mean()
+            resampled_runs.append(resampled)
+
+        setattr(object, attr, pd.concat(resampled_runs))
 
 
 def reduce_memory_usage(df: pd.DataFrame, show_reduction: bool = False) -> pd.DataFrame:
@@ -1476,14 +1780,52 @@ def reduce_memory_usage(df: pd.DataFrame, show_reduction: bool = False) -> pd.Da
     return df
 
 
+def validate_scenario(scenario, valid=("eGon2035", "eGon100RE")):
+    """
+    Validates that the given scenario is one of the supported scenarios.
+
+    The scenario only determines which data is loaded (e.g. from the oedb), not
+    the calendar year time series are indexed in (see :func:`get_reference_year`).
+
+    Parameters
+    ----------
+    scenario : str
+        Scenario to validate.
+    valid : tuple(str)
+        Scenario names considered valid. Default: ``("eGon2035", "eGon100RE")``.
+
+    Returns
+    -------
+    str
+        `scenario`, unchanged, if it is valid.
+
+    Raises
+    ------
+    ValueError
+        If `scenario` is not in `valid`.
+
+    """
+    if scenario not in valid:
+        raise ValueError(
+            f"Invalid input '{scenario}' for parameter 'scenario'. Possible "
+            f"options are {', '.join(repr(v) for v in valid)}."
+        )
+    return scenario
+
+
 def get_year_based_on_timeindex(edisgo_obj):
     """
     Checks if :py:attr:`~.network.timeseries.TimeSeries.timeindex` is already set and
     if so, returns the year of the time index.
 
+    .. deprecated::
+        All time series are indexed in the reference year (see
+        :func:`get_reference_year`), which should be used instead. This function is
+        kept for backwards compatibility and will be removed in a future release.
+
     Parameters
     ----------
-    edisgo_object : :class:`~.EDisGo`
+    edisgo_obj : :class:`~.EDisGo`
 
     Returns
     --------
@@ -1492,6 +1834,13 @@ def get_year_based_on_timeindex(edisgo_obj):
         otherwise it returns None.
 
     """
+    warnings.warn(
+        "get_year_based_on_timeindex is deprecated and will be removed in a "
+        "future release. All time series are indexed in the reference year, use "
+        "get_reference_year instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     year = edisgo_obj.timeseries.timeindex.year
     if len(year) == 0:
         return None
@@ -1502,6 +1851,12 @@ def get_year_based_on_timeindex(edisgo_obj):
 def get_year_based_on_scenario(scenario):
     """
     Returns the year the given scenario was set up for.
+
+    .. deprecated::
+        Time series are indexed in the reference year, independent of the
+        scenario (see :func:`get_reference_year`). Use :func:`validate_scenario`
+        to validate a scenario name instead. This function is kept for backwards
+        compatibility and will be removed in a future release.
 
     Parameters
     ----------
@@ -1516,12 +1871,42 @@ def get_year_based_on_scenario(scenario):
         provided it returns None.
 
     """
+    warnings.warn(
+        "get_year_based_on_scenario is deprecated and will be removed in a "
+        "future release. Time series are indexed in the reference year, "
+        "independent of the scenario (see get_reference_year); use "
+        "validate_scenario to validate a scenario name instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     if scenario == "eGon2035":
         return 2035
     elif scenario == "eGon100RE":
         return 2045
     else:
         return None
+
+
+def get_reference_year(edisgo_obj) -> int:
+    """
+    Returns the reference year used to index time series, as configured in
+    section 'timeindex', key 'reference_year' of
+    :class:`~.tools.config.Config`.
+
+    In case the reference year is a leap year, time series are still indexed
+    with 365 days, see :func:`shift_timeindex_to_year`.
+
+    Parameters
+    ----------
+    edisgo_obj : :class:`~.EDisGo`
+
+    Returns
+    --------
+    int
+        The configured reference year.
+
+    """
+    return edisgo_obj.config["timeindex"]["reference_year"]
 
 
 def hash_dataframe(df: pd.DataFrame) -> str:

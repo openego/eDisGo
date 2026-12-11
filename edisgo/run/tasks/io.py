@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import os
 
+import pandas as pd
+
 from edisgo.run.registry import register_task
 
 
@@ -139,7 +141,226 @@ def task_save(
     return edisgo
 
 
-@register_task("import_overlying_grid_data")
+def normalise_district_heating_labels(overlying_grid, logger):
+    """
+    Rewrite the district-heating column labels as the string of an integer.
+
+    Both district-heating-indexed frames are addressed downstream by the district
+    heating ID in that form ("130", never "130.0"): ``_build_heat_storage`` looks
+    up ``thermal_storage_units_central_soc`` as
+    ``loads_df.district_heating_id.astype(int).astype(str)``, and
+    ``aggregate_district_heating_components`` matches ``feedin_district_heating``
+    with ``str(int(district))``. eTraGo and CSV data arrive with float or integer
+    labels, which silently miss (feed-in) or raise a KeyError (SoC).
+
+    Shared by the two paths that can put overlying-grid data on an EDisGo object:
+    ``import_overlying_grid_data`` and ``load_from_base``.
+
+    Parameters
+    ----------
+    overlying_grid : edisgo.network.overlying_grid.OverlyingGrid
+        Component whose frames are normalised in place.
+    logger : logging.Logger
+        Logger to report unreadable or colliding labels on.
+
+    """
+    for attr in ("feedin_district_heating", "thermal_storage_units_central_soc"):
+        df = getattr(overlying_grid, attr)
+        if df is None or df.empty:
+            continue
+        # Per column, so that one unreadable label does not leave every other
+        # label of the frame unnormalised. The realistic producer of a single bad
+        # label is a geo-join in eGo that yields NaN for a heat bus without a
+        # matching district heating area.
+        renamed, unreadable = [], []
+        for col in df.columns:
+            try:
+                renamed.append(str(int(float(col))))
+            except (TypeError, ValueError, OverflowError):
+                # OverflowError is what inf raises, and it is not a subclass of
+                # the other two -- without it an inf label kills the whole run.
+                renamed.append(col)
+                unreadable.append(col)
+        if unreadable:
+            logger.warning(
+                f"Could not read {len(unreadable)} column label(s) of '{attr}' as "
+                f"district heating IDs ({unreadable}) — leaving those unchanged. "
+                f"Downstream lookups expect the ID as the string of an integer, so "
+                f"this data will not be found."
+            )
+        if len(set(map(str, renamed))) != len(renamed):
+            # Normalising can collapse distinct labels onto one another, e.g.
+            # 130.0 next to "130", or the "130.1" pandas produces for a duplicate
+            # CSV header. A duplicate label makes the downstream lookups return a
+            # DataFrame where a Series is expected, which fails far from here.
+            logger.warning(
+                f"Normalising the column labels of '{attr}' ({list(df.columns)}) "
+                f"would produce duplicates ({renamed}) — leaving them unchanged."
+            )
+            continue
+        if renamed != list(df.columns):
+            df = df.copy()
+            df.columns = renamed
+            setattr(overlying_grid, attr, df)
+
+
+# Values eGo hands over besides the time series. OverlyingGrid keeps only time
+# series, so the import task reads these itself. All are single values except the
+# central thermal storage capacity, which eGo gives per district heating area.
+_SINGLE_VALUES = (
+    "storage_units_max_hours",
+    "thermal_storage_decentral_capacity",
+    "thermal_storage_decentral_efficiency",
+    "thermal_storage_central_capacity",
+    "thermal_storage_central_efficiency",
+)
+
+_DISTRICT_HEATING_SECTORS = ("district_heating", "district_heating_resistive_heater")
+
+
+def _read_single_values(source, overlying_grid_data, overlying_grid_path):
+    """
+    Read the values eGo hands over besides the time series.
+
+    With ``source: etrago`` they are taken from `overlying_grid_data`, with
+    ``source: csv`` from one CSV file per key in `overlying_grid_path`, as eGo
+    exports them. A missing key or file gives None.
+
+    Returns
+    -------
+    dict
+        Value per key of ``_SINGLE_VALUES``. ``thermal_storage_central_capacity``
+        is a :pandas:`pandas.Series<Series>` indexed by district heating ID, all
+        others are numbers.
+
+    """
+    values = {}
+    for key in _SINGLE_VALUES:
+        if source == "etrago":
+            values[key] = overlying_grid_data.get(key)
+            continue
+        path = os.path.join(overlying_grid_path, f"{key}.csv")
+        if not os.path.isfile(path):
+            values[key] = None
+            continue
+        column = pd.read_csv(path, index_col=0).iloc[:, 0]
+        values[key] = (
+            column if key == "thermal_storage_central_capacity" else column.iloc[0]
+        )
+    return values
+
+
+def _district_heating_label(district_heating_id):
+    """District heating ID as the string of an integer, or None if it is none."""
+    try:
+        return str(int(float(district_heating_id)))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def set_thermal_storage_units(edisgo, values, logger):
+    """
+    Give the heat pumps the thermal storage capacities from eTraGo.
+
+    eTraGo has one thermal storage for individual heating per grid and one per
+    district heating area. In eDisGo each thermal storage belongs to one heat pump:
+
+    * Individual heating: as many heat pumps get a storage as the capacity allows
+      with at least 1 MWh per MW of heat pump power, taken in the order of their
+      names. The capacity is split between them by their nominal power. If the
+      capacity is too small for any of them, the first heat pump gets all of it.
+    * District heating: the whole storage of an area goes to its heat pump, or to
+      its first resistive heater if the area has no heat pump. eGo leaves the
+      storage out of the feed-in of the other heat suppliers, so the remaining heat
+      demand of that unit contains the charging and discharging of the storage (see
+      :func:`~.tools.tools.aggregate_district_heating_components`).
+
+    Rows of :attr:`~.network.heat.HeatPump.thermal_storage_units_df` for other heat
+    pumps are kept.
+
+    Parameters
+    ----------
+    edisgo : edisgo.EDisGo
+    values : dict
+        Capacities in MWh and efficiencies in p.u. from eTraGo, keyed like
+        ``_SINGLE_VALUES``.
+    logger : logging.Logger
+
+    """
+    loads = edisgo.topology.loads_df
+    heat_pumps = loads[loads.type == "heat_pump"]
+    storage_units = []
+
+    capacity = values.get("thermal_storage_decentral_capacity") or 0.0
+    individual = heat_pumps[heat_pumps.sector == "individual_heating"]
+    if capacity > 0 and individual.empty:
+        logger.warning(
+            f"eTraGo has {capacity:.3f} MWh of thermal storage for individual "
+            "heating, but this grid has no heat pumps for individual heating."
+        )
+    elif capacity > 0:
+        p_set_cumsum = individual.p_set.sort_index().cumsum()
+        selected = p_set_cumsum.index[p_set_cumsum <= capacity]
+        if selected.empty:
+            selected = p_set_cumsum.index[:1]
+        p_set = individual.loc[selected, "p_set"]
+        storage_units.append(
+            pd.DataFrame(
+                {
+                    "capacity": p_set * capacity / p_set.sum(),
+                    "efficiency": values.get("thermal_storage_decentral_efficiency"),
+                }
+            )
+        )
+
+    capacities = values.get("thermal_storage_central_capacity")
+    if capacities is None:
+        capacities = pd.Series(dtype=float)
+    district_heating = heat_pumps[heat_pumps.sector.isin(_DISTRICT_HEATING_SECTORS)]
+    labels = district_heating.get(
+        "district_heating_id", pd.Series(index=district_heating.index, dtype=float)
+    ).map(_district_heating_label)
+    for district, capacity in capacities.items():
+        if not capacity > 0:
+            continue
+        units = district_heating[labels == _district_heating_label(district)]
+        if units.empty:
+            logger.warning(
+                f"eTraGo has {capacity:.3f} MWh of thermal storage for district "
+                f"heating area {district}, but this grid has no heat pump there."
+            )
+            continue
+        heat_pump = units[units.sector == "district_heating"]
+        unit = (heat_pump if not heat_pump.empty else units).index[0]
+        storage_units.append(
+            pd.DataFrame(
+                {
+                    "capacity": [capacity],
+                    "efficiency": [values.get("thermal_storage_central_efficiency")],
+                },
+                index=[unit],
+            )
+        )
+
+    if not storage_units:
+        if not heat_pumps.empty:
+            logger.warning(
+                "eTraGo gives no thermal storage capacity for this grid. Its heat "
+                "pumps cannot shift their operation in time."
+            )
+        return
+    new = pd.concat(storage_units)
+    existing = edisgo.heat_pump.thermal_storage_units_df
+    edisgo.heat_pump.thermal_storage_units_df = pd.concat(
+        [existing.drop(index=new.index, errors="ignore"), new]
+    )
+    logger.info(
+        f"task 'import_overlying_grid_data': {new.capacity.sum():.3f} MWh of thermal "
+        f"storage from eTraGo at {len(new)} heat pump(s)."
+    )
+
+
+@register_task("import_overlying_grid_data", provides={"overlying_grid"})
 def task_import_overlying_grid_data(edisgo, ctx, *, overlying_grid_path=None):
     """
     Import overlying grid data into the EDisGo instance.
@@ -152,16 +373,36 @@ def task_import_overlying_grid_data(edisgo, ctx, *, overlying_grid_path=None):
     ``source: etrago`` consumes ``ctx.overlying_grid_data`` (a dict of
     DataFrames as returned by ``get_etrago_results_per_bus``), injected
     via the ``overlying_grid_data=`` kwarg of
-    :func:`edisgo.run.run_edisgo`. Sets overlying-grid attributes and
-    dispatchable/fluctuating generator time series from it.
+    :func:`edisgo.run.run_edisgo`, via
+    :meth:`~.network.overlying_grid.OverlyingGrid.from_etrago`. Sets
+    overlying-grid attributes and dispatchable/fluctuating generator
+    time series from it, the ``max_hours`` of all storage units from
+    ``storage_units_max_hours`` and the thermal storage units from the
+    ``thermal_storage_*_capacity`` and ``_efficiency`` keys (see
+    :func:`set_thermal_storage_units`).
 
     ``source: csv`` loads overlying-grid attributes from CSVs in
     ``overlying_grid.path`` (full directory path for ONE grid — same
     leaf-dir convention as ``grid.ding0_path``; callers handling many
-    grids must compose the per-grid subdirectory themselves).
+    grids must compose the per-grid subdirectory themselves) via
+    :meth:`~.network.overlying_grid.OverlyingGrid.from_csv`.
     ``dispatchable_generators_active_power.csv`` and
     ``renewables_potential.csv``, if present in that dir, are applied
-    as generator time series.
+    as generator time series. ``storage_units_max_hours.csv`` and the
+    ``thermal_storage_*.csv`` files, one value (or one per district heating
+    area) each as eGo exports them, are used as with ``source: etrago``.
+
+    Both ``OverlyingGrid`` methods above align the data they load onto
+    ``edisgo.timeseries.timeindex`` themselves (see
+    :func:`~.tools.tools.align_to_edisgo_timeindex`), warning on a year
+    shift — this task contains no calendar-year logic of its own.
+
+    District-heating column labels are normalised afterwards (see
+    :func:`normalise_district_heating_labels`), so downstream consumers
+    (e.g. the ``aggregate_district_heating`` task, which ``requires`` the
+    ``overlying_grid`` this task ``provides``) can address areas by the
+    string of an integer regardless of whether the source used float or
+    integer labels.
 
     Parameters
     ----------
@@ -180,27 +421,12 @@ def task_import_overlying_grid_data(edisgo, ctx, *, overlying_grid_path=None):
         The modified EDisGo instance.
 
     """
-    import pandas as pd
-
     og_cfg = ctx.raw_config.get("overlying_grid") or {}
     if not og_cfg.get("enabled"):
         return edisgo
 
     source = og_cfg.get("source")
     overlying_grid_data = ctx.overlying_grid_data
-    edisgo_ti = edisgo.timeseries.timeindex
-
-    soc_attrs = {
-        "storage_units_soc",
-        "thermal_storage_units_decentral_soc",
-        "thermal_storage_units_central_soc",
-    }
-
-    from edisgo.tools.tools import align_series_to_timeindex
-
-    def _to_edisgo_timeindex(ts, extra_step=False):
-        # bind the stage's edisgo time index to the shared aligner
-        return align_series_to_timeindex(ts, edisgo_ti, extra_step=extra_step)
 
     if source not in ("etrago", "csv"):
         ctx.logger.warning(
@@ -209,7 +435,8 @@ def task_import_overlying_grid_data(edisgo, ctx, *, overlying_grid_path=None):
         )
         return edisgo
 
-    # --- 1) load the overlying-grid attributes for the chosen source ---
+    # load (and, internally, year-align) the overlying-grid attributes for
+    # the chosen source
     if source == "etrago":
         if overlying_grid_data is None:
             ctx.logger.warning(
@@ -217,9 +444,7 @@ def task_import_overlying_grid_data(edisgo, ctx, *, overlying_grid_path=None):
                 "overlying_grid_data passed to run_edisgo — skipping."
             )
             return edisgo
-        for attr in edisgo.overlying_grid._attributes:
-            if attr in overlying_grid_data:
-                setattr(edisgo.overlying_grid, attr, overlying_grid_data[attr])
+        edisgo.overlying_grid.from_etrago(edisgo, overlying_grid_data)
     else:  # source == "csv"
         overlying_grid_path = overlying_grid_path or og_cfg.get("path")
         if overlying_grid_path is None:
@@ -228,47 +453,37 @@ def task_import_overlying_grid_data(edisgo, ctx, *, overlying_grid_path=None):
                 "overlying_grid.path configured — skipping."
             )
             return edisgo
-        edisgo.overlying_grid.from_csv(overlying_grid_path)
+        edisgo.overlying_grid.from_csv(overlying_grid_path, edisgo_obj=edisgo)
+    values = _read_single_values(source, overlying_grid_data, overlying_grid_path)
 
-    # --- 2) reindex the overlying-grid attributes onto the edisgo timeindex
-    # (data may use a different year; SOC series carry one extra end step) ---
-    for attr in edisgo.overlying_grid._attributes:
-        ts = getattr(edisgo.overlying_grid, attr)
-        if ts is None or ts.empty:
-            continue
-        setattr(
-            edisgo.overlying_grid,
-            attr,
-            _to_edisgo_timeindex(ts, extra_step=attr in soc_attrs),
+    # the battery state of charge is given in p.u. of eTraGo's storage
+    # capacity, so the storage units take over eTraGo's max_hours
+    max_hours = values["storage_units_max_hours"]
+    if max_hours:
+        edisgo.topology.storage_units_df["max_hours"] = max_hours
+        ctx.logger.info(
+            f"task 'import_overlying_grid_data': storage units take over "
+            f"max_hours = {max_hours} from eTraGo."
         )
+    set_thermal_storage_units(edisgo, values, ctx.logger)
 
-    # --- 3) set dispatchable/fluctuating generator time series ---
-    if source == "etrago":
-        disp_ts = overlying_grid_data.get("dispatchable_generators_active_power")
-        pot_ts = overlying_grid_data.get("renewables_potential")
-        if disp_ts is not None and not disp_ts.empty:
-            edisgo.set_time_series_active_power_predefined(
-                dispatchable_generators_ts=disp_ts,
-            )
-        if pot_ts is not None and not pot_ts.empty:
-            edisgo.set_time_series_active_power_predefined(
-                fluctuating_generators_ts=_to_edisgo_timeindex(pot_ts),
-            )
-    else:  # source == "csv": load the two generator-TS CSVs from the dir
+    # normalise the district-heating column labels (eTraGo/CSV data may carry
+    # float or integer labels; downstream consumers expect the string of an
+    # integer)
+    normalise_district_heating_labels(edisgo.overlying_grid, ctx.logger)
 
-        def _load_generator_ts(filename):
-            path = os.path.join(overlying_grid_path, filename)
-            if not os.path.isfile(path):
-                return None
-            ts = pd.read_csv(path, index_col=0, parse_dates=True)
-            return _to_edisgo_timeindex(ts)
-
-        disp_ts = _load_generator_ts("dispatchable_generators_active_power.csv")
-        pot_ts = _load_generator_ts("renewables_potential.csv")
-        if disp_ts is not None or pot_ts is not None:
-            edisgo.set_time_series_active_power_predefined(
-                dispatchable_generators_ts=disp_ts,
-                fluctuating_generators_ts=pot_ts,
-            )
+    # set dispatchable/fluctuating generator time series - both attributes
+    # were already loaded and year-aligned onto edisgo.timeseries.timeindex
+    # above, for either source
+    disp_ts = edisgo.overlying_grid.dispatchable_generators_active_power
+    pot_ts = edisgo.overlying_grid.renewables_potential
+    if disp_ts is not None and not disp_ts.empty:
+        edisgo.set_time_series_active_power_predefined(
+            dispatchable_generators_ts=disp_ts,
+        )
+    if pot_ts is not None and not pot_ts.empty:
+        edisgo.set_time_series_active_power_predefined(
+            fluctuating_generators_ts=pot_ts,
+        )
 
     return edisgo

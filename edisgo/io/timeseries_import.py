@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import datetime
 import logging
-import os
 
 import numpy as np
 import pandas as pd
@@ -25,34 +24,37 @@ from sqlalchemy.engine.base import Engine
 from workalendar.europe import Germany
 
 from edisgo.io.db import session_scope_egon_data
-from edisgo.tools import session_scope, tools
+from edisgo.tools import legacy_oep_table, session_scope, tools
 from edisgo.tools.config import Config
-
-if "READTHEDOCS" not in os.environ:
-    from egoio.db_tables import model_draft, supply
 
 logger = logging.getLogger(__name__)
 
 
-def _timeindex_helper_func(
-    edisgo_object, timeindex, default_year=2011, allow_leap_year=False
-):
+def _timeindex_helper_func(edisgo_object, timeindex=None):
     """
     Helper function to set up a timeindex for an entire year to initially set an index
     on the imported data and timeindex to select certain time steps.
+
+    The time index to select time steps is determined as follows:
+
+    1. `timeindex` is given: it is relabelled to the configured reference year
+       (see :func:`~.tools.tools.shift_timeindex_to_reference_year`).
+    2. `timeindex` is not given, but
+       :py:attr:`~.network.timeseries.TimeSeries.timeindex` is set: it is used
+       instead and set again via :attr:`~.EDisGo.set_timeindex`, which relabels it
+       to the reference year.
+    3. Neither is given: a warning is logged and the full year in the reference
+       year is used and set as :py:attr:`~.network.timeseries.TimeSeries.timeindex`.
+
+    The time index for the entire year contains the 8760 hours of the model data
+    (weather year 2011), relabelled to the reference year by date, so that each
+    time step keeps its date also in case the reference year is a leap year.
 
     Parameters
     ----------
     edisgo_object : :class:`~.EDisGo`
     timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>` or None
-        Timeindex that was provided by the user.
-    default_year : int
-        Default year to use in case no timeindex was provided by the user and no
-        timeindex is set in :py:attr:`~.network.timeseries.TimeSeries.timeindex`.
-    allow_leap_year : bool
-        If False and a leap year is given, either in `timeindex` given by the user or
-        set in :py:attr:`~.network.timeseries.TimeSeries.timeindex`, the default
-        year is used instead.
+        Timeindex that was provided by the user. See above for how it is used.
 
     Returns
     -------
@@ -61,25 +63,28 @@ def _timeindex_helper_func(
         Returns timeindex to select certain time steps and timeindex for entire year.
 
     """
-    if timeindex is None:
-        year = tools.get_year_based_on_timeindex(edisgo_object)
-        if year is None:
-            year = default_year
-            timeindex = pd.date_range(f"1/1/{year}", periods=8760, freq="H")
-        else:
-            timeindex = edisgo_object.timeseries.timeindex
-        timeindex_full = pd.date_range(f"1/1/{year}", periods=8760, freq="H")
+    reference_year = tools.get_reference_year(edisgo_object)
+    timeindex_full = tools.shift_timeindex_to_year(
+        pd.date_range("1/1/2011", periods=8760, freq="h"), reference_year
+    )
+
+    if timeindex is not None:
+        timeindex = tools.shift_timeindex_to_reference_year(edisgo_object, timeindex)
+    elif not edisgo_object.timeseries.timeindex.empty:
+        edisgo_object.set_timeindex(edisgo_object.timeseries.timeindex)
+        timeindex = edisgo_object.timeseries.timeindex
     else:
-        year = timeindex.year[0]
-        if allow_leap_year is False and pd.Timestamp(year, 1, 1).is_leap_year:
-            year = default_year
-            logger.warning(
-                f"A leap year was given. This is currently not valid. The year the "
-                f"data is indexed by is therefore set to the default value of "
-                f"{default_year}."
-            )
-            timeindex = pd.date_range(f"1/1/{year}", periods=8760, freq="H")
-        timeindex_full = pd.date_range(f"1/1/{year}", periods=8760, freq="H")
+        logger.warning(
+            f"No timeindex was set. TimeSeries.timeindex is set to reference "
+            f"year {reference_year}."
+        )
+        edisgo_object.set_timeindex(timeindex_full)
+        timeindex = timeindex_full
+
+    # the worst-case time index is not relabelled, so the full year is built in
+    # its year, too
+    if len(timeindex) > 0 and timeindex[0].year == 1970:
+        timeindex_full = tools.shift_timeindex_to_year(timeindex_full, 1970)
     return timeindex, timeindex_full
 
 
@@ -92,13 +97,12 @@ def feedin_oedb_legacy(edisgo_object, timeindex=None):
     ----------
     edisgo_obj : :class:`~.EDisGo`
     timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>` or None
-        Specifies time steps for which to return feed-in data. Leap years can currently
-        not be handled. In case the given timeindex contains a leap year, the data will
-        be indexed using the default year 2011 and returned for the whole year.
+        Specifies time steps for which to return feed-in data.
         If no timeindex is provided, the timeindex set in
         :py:attr:`~.network.timeseries.TimeSeries.timeindex` is used.
         If :py:attr:`~.network.timeseries.TimeSeries.timeindex` is not set, the data
-        is indexed using the default year 2011 and returned for the whole year.
+        is indexed using the reference year set in the config (default 2011) and
+        returned for the whole year.
 
     Returns
     -------
@@ -109,40 +113,13 @@ def feedin_oedb_legacy(edisgo_object, timeindex=None):
 
     """
 
-    def _retrieve_timeseries_from_oedb(session):
-        """Retrieve time series from oedb"""
-        feedin_sqla = session.query(
-            orm_feedin.w_id.label("weather_cell_id"),
-            orm_feedin.source.label("carrier"),
-            orm_feedin.feedin,
-        ).filter(
-            orm_feedin.w_id.in_(weather_cell_ids),
-            orm_feedin.power_class.in_([0, 4]),
-            orm_feedin_version,
-            orm_feedin.weather_year == 2011,
-        )
-        return pd.read_sql_query(
-            feedin_sqla.statement,
-            session.bind,
-        )
-
-    if edisgo_object.config["data_source"]["oedb_data_source"] == "model_draft":
-        orm_feedin_name = edisgo_object.config["model_draft"]["res_feedin_data"]
-        orm_feedin = model_draft.__getattribute__(orm_feedin_name)
-        orm_feedin_version = 1 == 1
-    else:
-        orm_feedin_name = edisgo_object.config["versioned"]["res_feedin_data"]
-        orm_feedin = supply.__getattribute__(orm_feedin_name)
-        orm_feedin_version = (
-            orm_feedin.version == edisgo_object.config["versioned"]["version"]
-        )
-
     weather_cell_ids = tools.get_weather_cells_intersecting_with_grid_district(
-        edisgo_object
+        edisgo_object,
     )
-
-    with session_scope() as session:
-        feedin_df = _retrieve_timeseries_from_oedb(session)
+    feedin_df = _query_feedin_oedb_legacy(
+        edisgo_object,
+        weather_cell_ids,
+    )
 
     # rename wind_onshore to wind
     feedin_df.carrier = feedin_df.carrier.str.replace("_onshore", "")
@@ -155,12 +132,62 @@ def feedin_oedb_legacy(edisgo_object, timeindex=None):
     )
 
     # set time index
-    timeindex, timeindex_full = _timeindex_helper_func(
-        edisgo_object, timeindex, default_year=2011, allow_leap_year=False
-    )
+    timeindex, timeindex_full = _timeindex_helper_func(edisgo_object, timeindex)
     feedin_df.index = timeindex_full
 
     return feedin_df.loc[timeindex, :].astype("float")
+
+
+def _query_feedin_oedb_legacy(edisgo_object, weather_cell_ids, engine=None):
+    """Query annual legacy wind and solar feed-in arrays from the OEP."""
+
+    # config files copied before egoio was dropped still name the egoio ORM class
+    # instead of the table
+    egoio_class_names = {"EgoRenewableFeedin": "ego_renewable_feedin"}
+    if edisgo_object.config["data_source"]["oedb_data_source"] == "model_draft":
+        orm_feedin_name = edisgo_object.config["model_draft"]["res_feedin_data"]
+        orm_feedin = legacy_oep_table(
+            "model_draft", egoio_class_names.get(orm_feedin_name, orm_feedin_name)
+        )
+        orm_feedin_version = 1 == 1
+    else:
+        orm_feedin_name = edisgo_object.config["versioned"]["res_feedin_data"]
+        orm_feedin = legacy_oep_table(
+            "supply", egoio_class_names.get(orm_feedin_name, orm_feedin_name)
+        )
+        orm_feedin_version = (
+            orm_feedin.version == edisgo_object.config["versioned"]["version"]
+        )
+
+    session_context = (
+        session_scope() if engine is None else session_scope_egon_data(engine)
+    )
+    reference_year = tools.get_reference_year(edisgo_object)
+    with session_context as session:
+        query = session.query(
+            orm_feedin.w_id.label("weather_cell_id"),
+            orm_feedin.source.label("carrier"),
+            orm_feedin.feedin,
+        ).filter(
+            orm_feedin.w_id.in_(weather_cell_ids),
+            orm_feedin.power_class.in_([0, 4]),
+            orm_feedin_version,
+            orm_feedin.weather_year == reference_year,
+        )
+        feedin_df = pd.read_sql_query(query.statement, session.bind)
+        if feedin_df.empty:
+            available_years = sorted(
+                year
+                for (year,) in session.query(orm_feedin.weather_year)
+                .filter(orm_feedin_version)
+                .distinct()
+            )
+            raise ValueError(
+                f"The legacy feed-in data contains no data for weather year "
+                f"{reference_year}, the configured reference year. Available "
+                f"weather years are: {', '.join(map(str, available_years))}."
+            )
+    return feedin_df
 
 
 def feedin_oedb(
@@ -178,13 +205,12 @@ def feedin_oedb(
     engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
         Database engine.
     timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>` or None
-        Specifies time steps for which to return feed-in data. Leap years can currently
-        not be handled. In case the given timeindex contains a leap year, the data will
-        be indexed using the default year 2011 and returned for the whole year.
+        Specifies time steps for which to return feed-in data.
         If no timeindex is provided, the timeindex set in
         :py:attr:`~.network.timeseries.TimeSeries.timeindex` is used.
         If :py:attr:`~.network.timeseries.TimeSeries.timeindex` is not set, the data
-        is indexed using the default year 2011 and returned for the whole year.
+        is indexed using the reference year set in the config (default 2011) and
+        returned for the whole year.
 
     Returns
     -------
@@ -198,6 +224,30 @@ def feedin_oedb(
     weather_cell_ids = tools.get_weather_cells_intersecting_with_grid_district(
         edisgo_object, engine=engine
     )
+
+    feedin_df = _query_feedin_oedb(engine, weather_cell_ids)
+
+    # rename pv to solar and wind_onshore to wind
+    feedin_df.carrier = feedin_df.carrier.str.replace("pv", "solar").str.replace(
+        "_onshore", ""
+    )
+    # add time step column
+    feedin_df["time_step"] = len(feedin_df) * [np.arange(0, 8760)]
+    # un-nest feedin and pivot so that time_step becomes index and carrier and
+    # weather_cell_id column names
+    feedin_df = feedin_df.explode(["feedin", "time_step"]).pivot(
+        index="time_step", columns=["carrier", "weather_cell_id"], values="feedin"
+    )
+
+    # set time index
+    timeindex, timeindex_full = _timeindex_helper_func(edisgo_object, timeindex)
+    feedin_df.index = timeindex_full
+
+    return feedin_df.loc[timeindex, :].astype("float")
+
+
+def _query_feedin_oedb(engine, weather_cell_ids):
+    """Query annual wind and solar feed-in arrays from the OEP."""
 
     config = Config()
     (egon_era5_renewable_feedin,) = config.import_tables_from_oep(
@@ -219,27 +269,7 @@ def feedin_oedb(
                 egon_era5_renewable_feedin.w_id, egon_era5_renewable_feedin.carrier
             )
         )
-        feedin_df = pd.read_sql(sql=query.statement, con=engine)
-
-    # rename pv to solar and wind_onshore to wind
-    feedin_df.carrier = feedin_df.carrier.str.replace("pv", "solar").str.replace(
-        "_onshore", ""
-    )
-    # add time step column
-    feedin_df["time_step"] = len(feedin_df) * [np.arange(0, 8760)]
-    # un-nest feedin and pivot so that time_step becomes index and carrier and
-    # weather_cell_id column names
-    feedin_df = feedin_df.explode(["feedin", "time_step"]).pivot(
-        index="time_step", columns=["carrier", "weather_cell_id"], values="feedin"
-    )
-
-    # set time index
-    timeindex, timeindex_full = _timeindex_helper_func(
-        edisgo_object, timeindex, default_year=2011, allow_leap_year=False
-    )
-    feedin_df.index = timeindex_full
-
-    return feedin_df.loc[timeindex, :].astype("float")
+        return pd.read_sql(sql=query.statement, con=engine)
 
 
 def load_time_series_demandlib(edisgo_obj, timeindex=None):
@@ -258,7 +288,8 @@ def load_time_series_demandlib(edisgo_obj, timeindex=None):
         Specifies time steps for which to return data. If no timeindex is provided, the
         timeindex set in :py:attr:`~.network.timeseries.TimeSeries.timeindex` is used.
         If :py:attr:`~.network.timeseries.TimeSeries.timeindex` is not set, the data
-        is indexed using the default year 2011 and returned for the whole year.
+        is indexed using the reference year set in the config (default 2011) and
+        returned for the whole year.
 
     Returns
     -------
@@ -269,9 +300,7 @@ def load_time_series_demandlib(edisgo_obj, timeindex=None):
         hold the sector type.
 
     """
-    timeindex, _ = _timeindex_helper_func(
-        edisgo_obj, timeindex, default_year=2011, allow_leap_year=True
-    )
+    timeindex, _ = _timeindex_helper_func(edisgo_obj, timeindex)
 
     year = timeindex[0].year
 
@@ -321,6 +350,13 @@ def load_time_series_demandlib(edisgo_obj, timeindex=None):
     # Resample 15-minute values to hourly values and sum across sectors
     elec_demand = elec_demand.resample("H").mean()
 
+    # time series are indexed without 29 February, see shift_timeindex_to_year, so
+    # in a leap year it is dropped and the profiles are normalized again
+    keep = tools._not_feb_29(elec_demand.index)
+    if not keep.all():
+        elec_demand = elec_demand.loc[keep]
+        elec_demand = elec_demand / elec_demand.sum()
+
     elec_demand.rename(
         columns={
             "g0": "cts",
@@ -347,13 +383,12 @@ def cop_oedb(edisgo_object, engine, weather_cell_ids, timeindex=None):
     weather_cell_ids : list(int) or list(float)
         List (or array) of weather cell IDs to obtain COP data for.
     timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>` or None
-        Specifies time steps for which to return data. Leap years can currently
-        not be handled. In case the given timeindex contains a leap year, the data will
-        be indexed using the default year 2011 and returned for the whole year.
+        Specifies time steps for which to return data.
         If no timeindex is provided, the timeindex set in
         :py:attr:`~.network.timeseries.TimeSeries.timeindex` is used.
         If :py:attr:`~.network.timeseries.TimeSeries.timeindex` is not set, the data
-        is indexed using the default year 2011 and returned for the whole year.
+        is indexed using the reference year set in the config (default 2011) and
+        returned for the whole year.
 
 
     Returns
@@ -364,9 +399,20 @@ def cop_oedb(edisgo_object, engine, weather_cell_ids, timeindex=None):
 
     """
     # set up time index to index COP data by
-    timeindex, timeindex_full = _timeindex_helper_func(
-        edisgo_object, timeindex, default_year=2011, allow_leap_year=False
+    timeindex, timeindex_full = _timeindex_helper_func(edisgo_object, timeindex)
+
+    cop = _query_cop_oedb(engine, weather_cell_ids)
+
+    # convert dataframe to have weather cell ID as column name and time index
+    cop = pd.DataFrame(
+        {w_id: ts.cop for w_id, ts in cop.iterrows()}, index=timeindex_full
     )
+
+    return cop.loc[timeindex, :]
+
+
+def _query_cop_oedb(engine, weather_cell_ids):
+    """Query annual heat-pump COP arrays from the OEP."""
 
     config = Config()
     (egon_era5_renewable_feedin,) = config.import_tables_from_oep(
@@ -384,14 +430,7 @@ def cop_oedb(edisgo_object, engine, weather_cell_ids, timeindex=None):
             .filter(egon_era5_renewable_feedin.w_id.in_(weather_cell_ids))
         )
 
-        cop = pd.read_sql(query.statement, engine, index_col="w_id")
-
-    # convert dataframe to have weather cell ID as column name and time index
-    cop = pd.DataFrame(
-        {w_id: ts.cop for w_id, ts in cop.iterrows()}, index=timeindex_full
-    )
-
-    return cop.loc[timeindex, :]
+        return pd.read_sql(query.statement, engine, index_col="w_id")
 
 
 def heat_demand_oedb(edisgo_obj, scenario, engine, timeindex=None):
@@ -415,14 +454,13 @@ def heat_demand_oedb(edisgo_obj, scenario, engine, timeindex=None):
     engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
         Database engine.
     timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>` or None
-        Specifies time steps for which to return data. Leap years can currently
-        not be handled. In case the given timeindex contains a leap year, the data will
-        be indexed using the default year (2035 in case of the 'eGon2035' and to 2045
-        in case of the 'eGon100RE' scenario) and returned for the whole year.
+        Specifies time steps for which to return data.
         If no timeindex is provided, the timeindex set in
-        :py:attr:`~.network.timeseries.TimeSeries.timeindex` is used.
-        If :py:attr:`~.network.timeseries.TimeSeries.timeindex` is not set, the data
-        is indexed using the default year and returned for the whole year.
+        :py:attr:`~.network.timeseries.TimeSeries.timeindex` is used. If that is
+        not set either, the time index to use is determined by
+        :func:`~.io.timeseries_import._timeindex_helper_func`, setting
+        :py:attr:`~.network.timeseries.TimeSeries.timeindex` to the configured
+        reference year (see :func:`~.tools.tools.get_reference_year`).
 
     Returns
     -------
@@ -432,19 +470,10 @@ def heat_demand_oedb(edisgo_obj, scenario, engine, timeindex=None):
         :attr:`~.network.topology.Topology.loads_df`.
 
     """
-    if scenario not in ["eGon2035", "eGon100RE"]:
-        raise ValueError(
-            "Invalid input for parameter 'scenario'. Possible options are "
-            "'eGon2035' and 'eGon100RE'."
-        )
+    tools.validate_scenario(scenario)
 
     # set up time index to index data by
-    timeindex, timeindex_full = _timeindex_helper_func(
-        edisgo_obj,
-        timeindex,
-        default_year=tools.get_year_based_on_scenario(scenario),
-        allow_leap_year=False,
-    )
+    timeindex, timeindex_full = _timeindex_helper_func(edisgo_obj, timeindex)
 
     pth_df = edisgo_obj.topology.loads_df[
         edisgo_obj.topology.loads_df.type == "heat_pump"
@@ -467,11 +496,11 @@ def heat_demand_oedb(edisgo_obj, scenario, engine, timeindex=None):
         # drop CTS profiles for buildings without a heat pump
         buildings_no_hp = [_ for _ in cts_profiles_df.columns if _ not in building_ids]
         cts_profiles_df = cts_profiles_df.drop(columns=buildings_no_hp)
-        # add residential and CTS profiles
-        individual_heating_df = pd.concat(
-            [residential_profiles_df, cts_profiles_df], axis=1
-        )
-        individual_heating_df = individual_heating_df.groupby(axis=1, level=0).sum()
+        # add residential and CTS profiles per building; a missing profile counts
+        # as zero, e.g. if there is no residential heat demand at all
+        individual_heating_df = residential_profiles_df.add(
+            cts_profiles_df, fill_value=0
+        ).fillna(0.0)
         # set column names to be heat pump names instead of building IDs
         individual_heating_df = pd.DataFrame(
             {
@@ -536,14 +565,13 @@ def electricity_demand_oedb(
     engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
         Database engine.
     timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>` or None
-        Specifies time steps for which to return data. Leap years can currently
-        not be handled. In case the given timeindex contains a leap year, the data will
-        be indexed using the default year (2035 in case of the 'eGon2035' and to 2045
-        in case of the 'eGon100RE' scenario) and returned for the whole year.
+        Specifies time steps for which to return data.
         If no timeindex is provided, the timeindex set in
-        :py:attr:`~.network.timeseries.TimeSeries.timeindex` is used.
-        If :py:attr:`~.network.timeseries.TimeSeries.timeindex` is not set, the data
-        is indexed using the default year and returned for the whole year.
+        :py:attr:`~.network.timeseries.TimeSeries.timeindex` is used. If that is
+        not set either, the time index to use is determined by
+        :func:`~.io.timeseries_import._timeindex_helper_func`, setting
+        :py:attr:`~.network.timeseries.TimeSeries.timeindex` to the configured
+        reference year (see :func:`~.tools.tools.get_reference_year`).
     load_names : list(str) or None
         Conventional loads (as in index of :attr:`~.network.topology.Topology.loads_df`)
         for which to retrieve electricity demand time series. If none are provided,
@@ -557,19 +585,10 @@ def electricity_demand_oedb(
         in index of :attr:`~.network.topology.Topology.loads_df`.
 
     """
-    if scenario not in ["eGon2035", "eGon100RE"]:
-        raise ValueError(
-            "Invalid input for parameter 'scenario'. Possible options are "
-            "'eGon2035' and 'eGon100RE'."
-        )
+    tools.validate_scenario(scenario)
 
     # set up time index to index data by
-    timeindex, timeindex_full = _timeindex_helper_func(
-        edisgo_obj,
-        timeindex,
-        default_year=tools.get_year_based_on_scenario(scenario),
-        allow_leap_year=False,
-    )
+    timeindex, timeindex_full = _timeindex_helper_func(edisgo_obj, timeindex)
 
     # set loads for which to retrieve electricity profiles
     if load_names is None:
@@ -684,9 +703,9 @@ def _get_zensus_cells_of_buildings(building_ids, engine):
     return df.drop_duplicates(subset=["building_id"])
 
 
-def get_residential_heat_profiles_per_building(building_ids, scenario, engine):
+def _query_residential_heat_profile_data(building_ids, scenario, engine):
     """
-    Gets residential heat demand profiles per building.
+    Query and normalize the OEP inputs for residential heat profiles.
 
     Parameters
     ----------
@@ -700,10 +719,9 @@ def get_residential_heat_profiles_per_building(building_ids, scenario, engine):
 
     Returns
     --------
-    :pandas:`pandas.DataFrame<DataFrame>`
-        Dataframe with residential heat demand profiles per building for one year in an
-        hourly resolution in MW. Index contains hour of the year (from 0 to 8759) and
-        column names are building ID as integer.
+    tuple(:pandas:`pandas.DataFrame<DataFrame>`)
+        Annual heat demand, daily profile assignments, normalized daily profiles,
+        and daily demand shares.
 
     """
 
@@ -813,7 +831,7 @@ def get_residential_heat_profiles_per_building(building_ids, scenario, engine):
         # unnest array of profile values per ID
         df_profiles = df_profiles.explode("idp")
         # add column for hour of day
-        df_profiles["hour"] = df_profiles.groupby(axis=0, level=0).cumcount() + 1
+        df_profiles["hour"] = df_profiles.groupby(level=0).cumcount() + 1
 
         return df_profiles
 
@@ -873,8 +891,12 @@ def get_residential_heat_profiles_per_building(building_ids, scenario, engine):
     # get peta demand of each zensus cell
     df_peta_demand = _get_peta_demand(zensus_cells, scenario)
     if df_peta_demand.empty:
-        logger.info(f"No residential heat demand for buildings: {building_ids}")
-        return pd.DataFrame(columns=building_ids)
+        return (
+            df_peta_demand,
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame(),
+        )
 
     # get daily heat profile IDs per building
     df_profiles_ids = _get_residential_heat_profile_ids(zensus_cells)
@@ -882,6 +904,44 @@ def get_residential_heat_profiles_per_building(building_ids, scenario, engine):
     df_profiles = _get_daily_profiles(df_profiles_ids["selected_idp_profiles"].unique())
     # get daily demand share of annual demand
     df_daily_demand_share = _get_daily_demand_share(zensus_cells)
+
+    return (
+        df_peta_demand,
+        df_profiles_ids,
+        df_profiles,
+        df_daily_demand_share,
+    )
+
+
+def get_residential_heat_profiles_per_building(building_ids, scenario, engine):
+    """
+    Get residential heat-demand profiles per building.
+
+    Parameters
+    ----------
+    building_ids : list(int)
+        Building IDs to retrieve profiles for.
+    scenario : str
+        OEP scenario, either ``eGon2035`` or ``eGon100RE``.
+    engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
+        Database engine.
+
+    Returns
+    -------
+    :pandas:`pandas.DataFrame<DataFrame>`
+        Hourly profiles in MW with building IDs as columns.
+    """
+
+    (
+        df_peta_demand,
+        df_profiles_ids,
+        df_profiles,
+        df_daily_demand_share,
+    ) = _query_residential_heat_profile_data(building_ids, scenario, engine)
+
+    if df_peta_demand.empty:
+        logger.info(f"No residential heat demand for buildings: {building_ids}")
+        return pd.DataFrame(columns=building_ids)
 
     # merge profile IDs to peta demand by zensus ID
     df_profile_merge = pd.merge(
@@ -952,6 +1012,27 @@ def get_district_heating_heat_demand_profiles(district_heating_ids, scenario, en
         and column names are district heating network ID as integer.
 
     """
+    df = _query_district_heating_heat_demand_profiles(
+        engine,
+        district_heating_ids,
+        scenario,
+    )
+
+    # unnest demand profile and make area_id column names
+    df = df.explode("dist_aggregated_mw")
+    df["hour_of_year"] = df.groupby("area_id").cumcount() + 1
+    df = df.pivot(index="hour_of_year", columns="area_id", values="dist_aggregated_mw")
+
+    return df.astype("float")
+
+
+def _query_district_heating_heat_demand_profiles(
+    engine,
+    district_heating_ids,
+    scenario,
+):
+    """Query annual district-heating demand arrays from the OEP."""
+
     config = Config()
     (egon_timeseries_district_heating,) = config.import_tables_from_oep(
         engine, ["egon_timeseries_district_heating"], "demand"
@@ -965,13 +1046,7 @@ def get_district_heating_heat_demand_profiles(district_heating_ids, scenario, en
             egon_timeseries_district_heating.area_id.in_(district_heating_ids),
             egon_timeseries_district_heating.scenario == scenario,
         )
-        df = pd.read_sql(query.statement, engine, index_col=None)
-    # unnest demand profile and make area_id column names
-    df = df.explode("dist_aggregated_mw")
-    df["hour_of_year"] = df.groupby("area_id").cumcount() + 1
-    df = df.pivot(index="hour_of_year", columns="area_id", values="dist_aggregated_mw")
-
-    return df.astype("float")
+        return pd.read_sql(query.statement, engine, index_col=None)
 
 
 def get_cts_profiles_per_building(edisgo_obj, scenario, sector, engine):
@@ -1007,25 +1082,13 @@ def get_cts_profiles_per_building(edisgo_obj, scenario, sector, engine):
         column names are building ID as integer.
 
     """
-    config = Config()
-    (egon_map_zensus_mvgd_buildings,) = config.import_tables_from_oep(
-        engine, ["egon_map_zensus_mvgd_buildings"], "boundaries"
-    )
-
     # get MV grid IDs of CTS loads
     cts_loads = edisgo_obj.topology.loads_df[
         (edisgo_obj.topology.loads_df.type == "conventional_load")
         & (edisgo_obj.topology.loads_df.sector == "cts")
     ]
     cts_building_ids = cts_loads.building_id.dropna().unique()
-    with session_scope_egon_data(engine) as session:
-        query = session.query(
-            egon_map_zensus_mvgd_buildings.building_id,
-            egon_map_zensus_mvgd_buildings.bus_id,
-        ).filter(
-            egon_map_zensus_mvgd_buildings.building_id.in_(cts_building_ids),
-        )
-        df = pd.read_sql(query.statement, engine, index_col="building_id")
+    df = _query_cts_building_grid_map(engine, cts_building_ids)
 
     # iterate over grid IDs and concatenate the per-grid profiles once instead of
     # inside the loop (concatenating inside the loop is O(grids^2) as each concat
@@ -1045,6 +1108,23 @@ def get_cts_profiles_per_building(edisgo_obj, scenario, sector, engine):
 
     # filter CTS loads in grid
     return profiles_df.loc[:, cts_building_ids]
+
+
+def _query_cts_building_grid_map(engine, building_ids):
+    """Query the MV-grid assignment of CTS buildings from the OEP."""
+
+    config = Config()
+    (egon_map_zensus_mvgd_buildings,) = config.import_tables_from_oep(
+        engine, ["egon_map_zensus_mvgd_buildings"], "boundaries"
+    )
+    with session_scope_egon_data(engine) as session:
+        query = session.query(
+            egon_map_zensus_mvgd_buildings.building_id,
+            egon_map_zensus_mvgd_buildings.bus_id,
+        ).filter(
+            egon_map_zensus_mvgd_buildings.building_id.in_(building_ids),
+        )
+        return pd.read_sql(query.statement, engine, index_col="building_id")
 
 
 def get_cts_profiles_per_grid(
@@ -1078,146 +1158,23 @@ def get_cts_profiles_per_grid(
 
     """
 
-    def _get_demand_share():
-        """
-        Get CTS demand share per building.
+    (
+        raw_substation_profile,
+        df_demand_share,
+        total_heat_demand,
+    ) = _query_cts_profiles_per_grid_data(bus_id, scenario, sector, engine)
+    if raw_substation_profile.empty:
+        return
 
-        Returns
-        --------
-        :pandas:`pandas.DataFrame<DataFrame>`
-            Index contains building ID and column 'profile_share' the corresponding
-            demand share.
-
-        """
-        if sector == "electricity":
-            db_table = egon_cts_electricity_demand_building_share
-        else:
-            db_table = egon_cts_heat_demand_building_share
-
-        with session_scope_egon_data(engine) as session:
-            query = session.query(
-                db_table.building_id,
-                db_table.profile_share,
-            ).filter(
-                db_table.scenario == scenario,
-                db_table.bus_id == bus_id,
-            )
-            df = pd.read_sql(query.statement, engine, index_col="building_id")
-        return df
-
-    def _get_substation_profile():
-        """
-        Get aggregated CTS demand profile used in eTraGo.
-
-        In case of heat the profile only contains zensus cells with individual heating.
-        In order to obtain a profile for the whole MV grid it needs to be scaled by the
-        grid's total CTS demand from peta.
-
-        Returns
-        --------
-        :pandas:`pandas.DataFrame<DataFrame>`
-            Index contains bus ID and columns contain time steps, numbered from 0 to
-            8759.
-
-        """
-        if sector == "electricity":
-            db_table = egon_etrago_electricity_cts
-        else:
-            db_table = egon_etrago_heat_cts
-
-        with session_scope_egon_data(engine) as session:
-            query = session.query(
-                db_table.bus_id,
-                db_table.p_set,
-            ).filter(
-                db_table.scn_name == scenario,
-                db_table.bus_id == bus_id,
-            )
-            df = pd.read_sql(query.statement, engine, index_col=None)
-        df = pd.DataFrame.from_dict(
-            df.set_index("bus_id")["p_set"].to_dict(),
-            orient="index",
+    df_cts_substation_profiles = pd.DataFrame.from_dict(
+        raw_substation_profile.set_index("bus_id")["p_set"].to_dict(),
+        orient="index",
+    )
+    if sector == "heat":
+        scaling_factor = (
+            total_heat_demand / df_cts_substation_profiles.loc[bus_id, :].sum()
         )
-
-        if sector == "heat" and not df.empty:
-            total_heat_demand = _get_total_heat_demand_grid()
-            scaling_factor = total_heat_demand / df.loc[bus_id, :].sum()
-            df.loc[bus_id, :] *= scaling_factor
-
-        return df
-
-    def _get_total_heat_demand_grid():
-        """
-        Returns total annual CTS heat demand for all CTS buildings in the MV grid,
-        including the ones connected to a district heating system.
-
-        Returns
-        -------
-        float
-            Total CTS heat demand in MV grid.
-
-        """
-        with session_scope_egon_data(engine) as session:
-            query = session.query(
-                egon_map_zensus_grid_districts.zensus_population_id,
-                egon_peta_heat.demand,
-            ).filter(
-                egon_peta_heat.sector == "service",
-                egon_peta_heat.scenario == scenario,
-                egon_map_zensus_grid_districts.bus_id == int(bus_id),
-                egon_map_zensus_grid_districts.zensus_population_id
-                == egon_peta_heat.zensus_population_id,
-            )
-
-            df = pd.read_sql(query.statement, engine, index_col=None)
-        return df.demand.sum()
-
-    config = Config()
-
-    # saio.register_schema("demand", engine)
-
-    if sector == "electricity":
-        (
-            egon_cts_electricity_demand_building_share,
-            egon_etrago_electricity_cts,
-        ) = config.import_tables_from_oep(
-            engine,
-            [
-                "egon_cts_electricity_demand_building_share",
-                "egon_etrago_electricity_cts",
-            ],
-            "demand",
-        )
-
-        df_cts_substation_profiles = _get_substation_profile()
-        if df_cts_substation_profiles.empty:
-            return
-        df_demand_share = _get_demand_share()
-
-    elif sector == "heat":
-        (
-            egon_cts_heat_demand_building_share,
-            egon_etrago_heat_cts,
-            egon_peta_heat,
-        ) = config.import_tables_from_oep(
-            engine,
-            [
-                "egon_cts_heat_demand_building_share",
-                "egon_etrago_heat_cts",
-                "egon_peta_heat",
-            ],
-            "demand",
-        )
-        (egon_map_zensus_grid_districts,) = config.import_tables_from_oep(
-            engine, ["egon_map_zensus_grid_districts"], "boundaries"
-        )
-        df_cts_substation_profiles = _get_substation_profile()
-        if df_cts_substation_profiles.empty:
-            return
-        df_demand_share = _get_demand_share()
-
-    else:
-        raise KeyError("Sector needs to be either 'electricity' or 'heat'")
+        df_cts_substation_profiles.loc[bus_id, :] *= scaling_factor
 
     shares = df_demand_share["profile_share"]
     profile_ts = df_cts_substation_profiles.loc[bus_id]
@@ -1234,17 +1191,98 @@ def get_cts_profiles_per_grid(
             logger.warning("Total CTS electricity demand does not match.")
     if sector == "heat":
         check_sum_profile = building_profiles.sum().sum()
-        check_sum_db = _get_total_heat_demand_grid()
+        check_sum_db = total_heat_demand
         if not np.isclose(check_sum_profile, check_sum_db, atol=1e-1):
             logger.warning("Total CTS heat demand does not match.")
     return building_profiles
 
 
-def get_residential_electricity_profiles_per_building(
+def _query_cts_profiles_per_grid_data(bus_id, scenario, sector, engine):
+    """Query raw CTS shares, substation profile and optional heat demand."""
+
+    config = Config()
+    if sector == "electricity":
+        demand_share_table, substation_table = config.import_tables_from_oep(
+            engine,
+            [
+                "egon_cts_electricity_demand_building_share",
+                "egon_etrago_electricity_cts",
+            ],
+            "demand",
+        )
+        heat_demand_table = None
+        grid_map_table = None
+    elif sector == "heat":
+        (
+            demand_share_table,
+            substation_table,
+            heat_demand_table,
+        ) = config.import_tables_from_oep(
+            engine,
+            [
+                "egon_cts_heat_demand_building_share",
+                "egon_etrago_heat_cts",
+                "egon_peta_heat",
+            ],
+            "demand",
+        )
+        (grid_map_table,) = config.import_tables_from_oep(
+            engine, ["egon_map_zensus_grid_districts"], "boundaries"
+        )
+    else:
+        raise KeyError("Sector needs to be either 'electricity' or 'heat'")
+
+    with session_scope_egon_data(engine) as session:
+        query = session.query(
+            substation_table.bus_id,
+            substation_table.p_set,
+        ).filter(
+            substation_table.scn_name == scenario,
+            substation_table.bus_id == bus_id,
+        )
+        raw_substation_profile = pd.read_sql(query.statement, engine, index_col=None)
+
+    if raw_substation_profile.empty:
+        return raw_substation_profile, pd.DataFrame(), None
+
+    with session_scope_egon_data(engine) as session:
+        query = session.query(
+            demand_share_table.building_id,
+            demand_share_table.profile_share,
+        ).filter(
+            demand_share_table.scenario == scenario,
+            demand_share_table.bus_id == bus_id,
+        )
+        demand_share = pd.read_sql(
+            query.statement,
+            engine,
+            index_col="building_id",
+        )
+
+    total_heat_demand = None
+    if sector == "heat":
+        with session_scope_egon_data(engine) as session:
+            query = session.query(
+                grid_map_table.zensus_population_id,
+                heat_demand_table.demand,
+            ).filter(
+                heat_demand_table.sector == "service",
+                heat_demand_table.scenario == scenario,
+                grid_map_table.bus_id == int(bus_id),
+                grid_map_table.zensus_population_id
+                == heat_demand_table.zensus_population_id,
+            )
+            heat_demand = pd.read_sql(query.statement, engine, index_col=None)
+        total_heat_demand = heat_demand.demand.sum()
+
+    return raw_substation_profile, demand_share, total_heat_demand
+
+
+def _query_residential_electricity_profile_data(
     building_ids: list[int], scenario: str, engine: Engine
 ) -> pd.DataFrame:
     """
-    Gets residential electricity demand profiles per building.
+    Query and normalize the OEP inputs for residential electricity profiles.
 
     Parameters
     ----------
@@ -1258,10 +1296,9 @@ def get_residential_electricity_profiles_per_building(
 
     Returns
     --------
-    :pandas:`pandas.DataFrame<DataFrame>`
-        Dataframe with residential electricity demand profiles per building for one year
-        in an hourly resolution in MW. Index contains hour of the year (from 0 to 8759)
-        and column names are building ID as integer.
+    tuple(:pandas:`pandas.DataFrame<DataFrame>`)
+        Scaling factors, building-to-profile assignments, and normalized hourly
+        profiles.
 
     """
 
@@ -1374,18 +1411,55 @@ def get_residential_electricity_profiles_per_building(
     # get profile scaling factors per zensus cell
     scaling_factors_zensus_cells = _get_scaling_factors_of_zensus_cells(zensus_ids)
 
-    # get profile IDs per building and merge scaling factors
+    # get profile IDs and hourly profiles
     profile_ids_buildings = _get_profile_ids_of_buildings(building_ids)
+    if profile_ids_buildings.empty:
+        return scaling_factors_zensus_cells, profile_ids_buildings, pd.DataFrame()
+
     profile_ids = profile_ids_buildings.profile_id.unique()
+    profiles_df = _get_profiles(profile_ids)
+
+    return scaling_factors_zensus_cells, profile_ids_buildings, profiles_df
+
+
+def get_residential_electricity_profiles_per_building(
+    building_ids: list[int], scenario: str, engine: Engine
+) -> pd.DataFrame:
+    """
+    Get residential electricity-demand profiles per building.
+
+    Parameters
+    ----------
+    building_ids : list(int)
+        Building IDs to retrieve profiles for.
+    scenario : str
+        OEP scenario: ``eGon2021``, ``eGon2035`` or ``eGon100RE``.
+    engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
+        Database engine.
+
+    Returns
+    -------
+    :pandas:`pandas.DataFrame<DataFrame>`
+        Hourly profiles in MW with building IDs as columns.
+    """
+
+    (
+        scaling_factors_zensus_cells,
+        profile_ids_buildings,
+        profiles_df,
+    ) = _query_residential_electricity_profile_data(
+        building_ids,
+        scenario,
+        engine,
+    )
+
+    # merge profile scaling factors into the building-to-profile mapping
     profile_ids_buildings = profile_ids_buildings.join(
         scaling_factors_zensus_cells, on="cell_id"
     )
     if profile_ids_buildings.empty:
         logger.info("No residential electricity demand.")
         return pd.DataFrame()
-
-    # get hourly profiles per profile ID
-    profiles_df = _get_profiles(profile_ids)
 
     # calculate demand profile per building
     #
@@ -1426,9 +1500,9 @@ def get_residential_electricity_profiles_per_building(
     return ts_df
 
 
-def get_industrial_electricity_profiles_per_site(site_ids, scenario, engine):
+def _query_industrial_electricity_profile_data(site_ids, scenario, engine):
     """
-    Gets industrial electricity demand profiles per site and OSM area.
+    Query industrial electricity profiles for sites and OSM areas.
 
     Parameters
     ----------
@@ -1442,10 +1516,8 @@ def get_industrial_electricity_profiles_per_site(site_ids, scenario, engine):
 
     Returns
     --------
-    :pandas:`pandas.DataFrame<DataFrame>`
-        Dataframe with industrial electricity demand profiles per site and OSM area for
-        one year in an hourly resolution in MW. Index contains hour of the year (from 0
-        to 8759) and column names are site ID as integer.
+    tuple(:pandas:`pandas.DataFrame<DataFrame>`)
+        Raw annual profiles from the industrial-site and OSM-area tables.
 
     """
 
@@ -1518,10 +1590,40 @@ def get_industrial_electricity_profiles_per_site(site_ids, scenario, engine):
     profiles_sites = _get_load_curves_sites(site_ids)
     profiles_areas = _get_load_curves_areas(site_ids)
 
+    return profiles_sites, profiles_areas
+
+
+def get_industrial_electricity_profiles_per_site(site_ids, scenario, engine):
+    """
+    Get industrial electricity-demand profiles per site and OSM area.
+
+    Parameters
+    ----------
+    site_ids : list(int)
+        Industrial site and OSM IDs to retrieve profiles for.
+    scenario : str
+        OEP scenario: ``eGon2021``, ``eGon2035`` or ``eGon100RE``.
+    engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
+        Database engine.
+
+    Returns
+    -------
+    :pandas:`pandas.DataFrame<DataFrame>`
+        Hourly profiles in MW with site or OSM IDs as columns.
+    """
+
+    profiles_sites, profiles_areas = _query_industrial_electricity_profile_data(
+        site_ids,
+        scenario,
+        engine,
+    )
+
     # concat profiles
     profiles_df = pd.concat([profiles_sites, profiles_areas])
     # add time step column
-    profiles_df["time_step"] = len(profiles_df) * [np.arange(0, 8760)]
+    profiles_df["time_step"] = profiles_df.p_set.apply(
+        lambda profile: np.arange(len(profile))
+    )
     # un-nest p_set and pivot so that time_step becomes index and site_id the
     # name of the columns
     return (

@@ -1,13 +1,156 @@
 import copy
+import logging
+import os
+import shutil
+
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from numpy.testing import assert_allclose, assert_array_equal
+from pandas.testing import assert_index_equal
 
 from edisgo import EDisGo
 from edisgo.tools import tools
+from edisgo.tools.config import Config
+
+
+def _district_heating_grid(cop_rh=1.0):
+    """
+    Small grid with one district heating area (ID 130) holding a heat pump and a
+    resistive heater, plus the heat-pump data the aggregation needs.
+    """
+    edisgo = EDisGo(ding0_grid=pytest.ding0_test_network_path)
+    edisgo.set_timeindex(pd.date_range("2011-01-01", periods=3, freq="h"))
+    for sector, p_set in (
+        ("district_heating", 2),
+        ("district_heating_resistive_heater", 5),
+    ):
+        edisgo.add_component(
+            comp_type="load",
+            type="heat_pump",
+            sector=sector,
+            district_heating_id=130,
+            ts_active_power=pd.Series(
+                index=edisgo.timeseries.timeindex, data=[1.0, 1.0, 1.0]
+            ),
+            ts_reactive_power="default",
+            bus=edisgo.topology.buses_df.index[27],
+            p_set=p_set,
+        )
+    loads = edisgo.topology.loads_df
+    hp = loads.index[loads.sector == "district_heating"][0]
+    rh = loads.index[loads.sector == "district_heating_resistive_heater"][0]
+    ti = edisgo.timeseries.timeindex
+    edisgo.heat_pump.cop_df = pd.DataFrame(
+        {hp: [3.0] * 3, rh: [cop_rh] * 3}, index=ti
+    )
+    edisgo.heat_pump.heat_demand_df = pd.DataFrame(
+        {hp: [9.0] * 3, rh: [9.0] * 3}, index=ti
+    )
+    return edisgo, hp, rh
+
+
+class TestAggregateDistrictHeatingComponents:
+    """
+    Unit tests for :func:`edisgo.tools.tools.aggregate_district_heating_components`.
+    """
+
+    def test_area_without_a_central_heat_pump_warns_instead_of_raising(self, caplog):
+        """
+        An area can hold several resistive heaters and no heat pump: central
+        heat pumps and central resistive heaters are imported by independent
+        queries, and a resistive heater that cannot be attached to a heat pump
+        is integrated on its own (io.heat_pump_import). Picking the heat pump
+        used to index [0] into an empty selection and raise IndexError.
+        """
+        import logging
+
+        edisgo, hp, rh = _district_heating_grid()
+        # turn the heat pump into a second resistive heater
+        edisgo.topology.loads_df.at[hp, "sector"] = (
+            "district_heating_resistive_heater"
+        )
+
+        with caplog.at_level(logging.WARNING, logger="edisgo.tools.tools"):
+            tools.aggregate_district_heating_components(edisgo)
+
+        # no crash, both units survive, and the reason is stated
+        assert hp in edisgo.topology.loads_df.index
+        assert rh in edisgo.topology.loads_df.index
+        assert "cannot be merged" in caplog.text
+
+    def test_area_without_a_resistive_heater_is_left_alone(self):
+        """The mirror case: several units, none of them a resistive heater."""
+        edisgo, hp, rh = _district_heating_grid()
+        edisgo.topology.loads_df.at[rh, "sector"] = "district_heating"
+
+        tools.aggregate_district_heating_components(edisgo)
+
+        assert hp in edisgo.topology.loads_df.index
+        assert rh in edisgo.topology.loads_df.index
+
+    def test_aggregated_cop_reproduces_the_electricity_demand(self):
+        """
+        The aggregated COP must reproduce the electricity the two components
+        actually draw, i.e. it is the harmonic mean of their COPs weighted by
+        heat share, not the arithmetic one.
+
+        Heat pump COP 3 with 2 MW rated power covers 6 MW of the 9 MW demand
+        drawing 2 MW; the resistive heater at COP 1 covers the remaining 3 MW
+        drawing 3 MW. So 5 MW in total and COP_agg = 9 / 5 = 1.8. The
+        arithmetic mean gives 2/3 * 3 + 1/3 * 1 = 2.333, i.e. 3.857 MW -- 23 %
+        of the electricity demand missing.
+        """
+        edisgo, hp, _ = _district_heating_grid(cop_rh=1.0)
+        tools.aggregate_district_heating_components(edisgo)
+
+        cop = edisgo.heat_pump.cop_df[hp]
+        demand = edisgo.heat_pump.heat_demand_df[hp]
+        assert_allclose(cop.values, 1.8)
+        # the definition that matters: heat demand over aggregated COP is the
+        # electricity the two components really draw
+        assert_allclose((demand / cop).values, 5.0)
+
+    def test_aggregated_cop_is_unchanged_while_the_heat_pump_suffices(self):
+        """
+        As long as the heat pump alone can cover the demand the resistive
+        heater never runs, so the aggregated COP stays the heat pump's.
+        """
+        edisgo, hp, _ = _district_heating_grid(cop_rh=1.0)
+        # 3 MW demand needs 1 MW electricity, below the 2 MW rated power
+        edisgo.heat_pump.heat_demand_df.loc[:, :] = 3.0
+        tools.aggregate_district_heating_components(edisgo)
+        assert_allclose(edisgo.heat_pump.cop_df[hp].values, 3.0)
+
+    def test_feedin_above_demand_gives_a_negative_demand(self, caplog):
+        """
+        Where other heat sources deliver more than the network needs, the remaining
+        heat demand is negative, so that a thermal storage of the unit can take up
+        that heat. The operating strategy switches the power-to-heat unit off there
+        instead of turning it into a generator.
+        """
+        import logging
+
+        edisgo, hp, _ = _district_heating_grid()
+        # 12 MW of solar thermal against a 9 MW demand in the middle time step
+        feedin = pd.DataFrame(
+            {"130": [1.0, 12.0, 1.0]}, index=edisgo.timeseries.timeindex
+        )
+        with caplog.at_level(logging.WARNING, logger="edisgo.tools.tools"):
+            tools.aggregate_district_heating_components(
+                edisgo, feedin_district_heating=feedin
+            )
+
+        demand = edisgo.heat_pump.heat_demand_df[hp]
+        assert demand.tolist() == [8.0, -3.0, 8.0]
+        assert "exceeds the heat demand" in caplog.text
+        # and the resulting load is not an injection
+        edisgo.apply_heat_pump_operating_strategy(heat_pump_names=[hp])
+        assert edisgo.timeseries.loads_active_power[hp].iloc[1] == 0.0
+        assert (edisgo.timeseries.loads_active_power[hp] >= 0).all()
 
 
 class TestTools:
@@ -431,9 +574,44 @@ class TestTools:
         assert tools.determine_bus_voltage_level(self.edisgo, bus_voltage_level_6) == 6
         assert tools.determine_bus_voltage_level(self.edisgo, bus_voltage_level_7) == 7
 
-    def test_get_weather_cells_intersecting_with_grid_district(self):
+    @pytest.mark.parametrize(
+        "supplied_engine", [None, object()], ids=["no-engine", "supplied-engine"]
+    )
+    def test_legacy_weather_cells_ignore_supplied_engine(
+        self, monkeypatch, supplied_engine
+    ):
+        """Legacy weather queries must always use the legacy session."""
+        session = Mock()
+        query = session.query.return_value.filter.return_value
+        query.session = session
+        context = MagicMock()
+        context.__enter__.return_value = session
+        legacy_session = Mock(return_value=context)
+        other_session = Mock(side_effect=AssertionError("Wrong database connection"))
+        read_sql = Mock(return_value=pd.DataFrame({"gid": [1122075]}))
+        monkeypatch.setattr(tools, "legacy_oep_table", Mock())
+        monkeypatch.setattr(tools, "session_scope", legacy_session)
+        monkeypatch.setattr(tools, "session_scope_egon_data", other_session)
+        monkeypatch.setattr(tools.pd, "read_sql", read_sql)
+
         weather_cells = tools.get_weather_cells_intersecting_with_grid_district(
-            self.edisgo
+            self.edisgo, engine=supplied_engine
+        )
+
+        legacy_session.assert_called_once_with()
+        other_session.assert_not_called()
+        read_sql.assert_called_once_with(sql=query.statement, con=session.bind)
+        generator_cells = set(
+            self.edisgo.topology.generators_df.weather_cell_id.dropna()
+        )
+        assert weather_cells == {1122075} | generator_cells
+
+    @pytest.mark.oep
+    def test_get_weather_cells_intersecting_with_grid_district_legacy_live(
+        self,
+    ):
+        weather_cells = tools.get_weather_cells_intersecting_with_grid_district(
+            self.edisgo,
         )
         assert len(weather_cells) == 4
         assert 1123075 in weather_cells
@@ -444,12 +622,16 @@ class TestTools:
         # for some reason..
         assert 1122074 in weather_cells
 
-    def test_get_weather_cells_intersecting_with_grid_district_egon(self):
+    @pytest.mark.oep
+    def test_get_weather_cells_intersecting_with_grid_district_egon_live(
+        self,
+        oep_engine,
+    ):
         edisgo_obj = EDisGo(
             ding0_grid=pytest.ding0_test_network_3_path, legacy_ding0_grids=False
         )
         weather_cells = tools.get_weather_cells_intersecting_with_grid_district(
-            edisgo_obj, pytest.engine
+            edisgo_obj, oep_engine
         )
         assert len(weather_cells) == 2
         assert 11051 in weather_cells
@@ -490,3 +672,153 @@ class TestTools:
     def test_reduce_memory_usage(self):
         # ToDo implement
         pass
+
+    def test_shift_timeindex_to_year(self, caplog):
+        # test with a normal (non-leap) year source and a normal target year
+        source = pd.date_range("1/1/2011", periods=8760, freq="H")
+        shifted = tools.shift_timeindex_to_year(source, 2035)
+        assert_index_equal(shifted, pd.date_range("1/1/2035", periods=8760, freq="H"))
+        assert not shifted.has_duplicates
+
+        # test with a leap year source containing 29 February and a non-leap
+        # target year - the 29 February time steps must be dropped and a
+        # warning logged, the result must not contain duplicate timestamps
+        source_leap = pd.date_range("1/1/2020", periods=8784, freq="H")
+        assert ((source_leap.month == 2) & (source_leap.day == 29)).sum() == 24
+        with caplog.at_level(logging.WARNING):
+            shifted = tools.shift_timeindex_to_year(source_leap, 2035)
+        assert "29 February" in caplog.text
+        assert ((shifted.month == 2) & (shifted.day == 29)).sum() == 0
+        assert len(shifted) == 8760
+        assert not shifted.has_duplicates
+        assert_index_equal(shifted, pd.date_range("1/1/2035", periods=8760, freq="H"))
+
+        # test that shifting onto a leap year target also drops 29 February and
+        # keeps each date
+        shifted = tools.shift_timeindex_to_year(source_leap, 2032)
+        assert ((shifted.month == 2) & (shifted.day == 29)).sum() == 0
+        assert len(shifted) == 8760
+        assert shifted[59 * 24] == pd.Timestamp("2032-03-01")
+        shifted = tools.shift_timeindex_to_year(source, 2032)
+        assert len(shifted) == 8760
+        assert shifted[-1] == pd.Timestamp("2032-12-31 23:00")
+
+        # test with empty index
+        empty_index = pd.DatetimeIndex([])
+        assert tools.shift_timeindex_to_year(empty_index, 2035).empty
+
+    def test_shift_timeindex_to_reference_year(self, caplog, monkeypatch):
+        edisgo_obj = EDisGo(ding0_grid=pytest.ding0_test_network_path)
+
+        # test index in a different year is relabelled with a warning
+        with caplog.at_level(logging.WARNING):
+            shifted = tools.shift_timeindex_to_reference_year(
+                edisgo_obj, pd.date_range("1/1/2035", periods=3, freq="H")
+            )
+        assert "relabelled to the reference year 2011" in caplog.text
+        assert_index_equal(shifted, pd.date_range("1/1/2011", periods=3, freq="H"))
+
+        # test worst-case index is not changed
+        worst_case_index = pd.date_range("1/1/1970", periods=4, freq="H")
+        assert tools.shift_timeindex_to_reference_year(
+            edisgo_obj, worst_case_index
+        ).equals(worst_case_index)
+
+        # test leap reference year
+        monkeypatch.setitem(edisgo_obj.config["timeindex"], "reference_year", 2020)
+        shifted = tools.shift_timeindex_to_reference_year(
+            edisgo_obj, pd.date_range("1/1/2020", periods=8784, freq="H")
+        )
+        assert len(shifted) == 8760
+        assert shifted[0].year == 2020
+
+        # test index across the year boundary
+        with pytest.raises(ValueError, match="year boundary"):
+            tools.shift_timeindex_to_reference_year(
+                edisgo_obj,
+                pd.date_range("12/31/2011 22:00", "1/1/2012 01:00", freq="H"),
+            )
+
+        # test index only containing 29 February
+        with pytest.raises(ValueError, match="only contains time steps on 29"):
+            tools.shift_timeindex_to_reference_year(
+                edisgo_obj, pd.date_range("2/29/2020", periods=24, freq="H")
+            )
+
+    def test_shift_to_reference_year(self, caplog):
+        edisgo_obj = EDisGo(ding0_grid=pytest.ding0_test_network_path)
+
+        # test data reaching into the previous year is kept as it is
+        df = pd.DataFrame(
+            {"a": 1.0},
+            index=pd.date_range("12/31/2010 23:00", "1/2/2011 00:00", freq="H"),
+        )
+        assert tools.shift_to_reference_year(edisgo_obj, df, name="df") is df
+
+        # test full leap year plus one trailing step is relabelled as a whole
+        df = pd.DataFrame(
+            {"a": 1.0}, index=pd.date_range("1/1/2020", "1/1/2021", freq="H")
+        )
+        with caplog.at_level(logging.WARNING):
+            shifted = tools.shift_to_reference_year(edisgo_obj, df, name="df")
+        assert "The time index of df is set in year 2020" in caplog.text
+        assert "29 February" in caplog.text
+        assert_index_equal(
+            shifted.index, pd.date_range("1/1/2011", "1/1/2012", freq="H")
+        )
+
+        # test worst-case data is not changed
+        df = pd.DataFrame(
+            {"a": 1.0}, index=pd.date_range("1/1/1970", periods=4, freq="H")
+        )
+        assert tools.shift_to_reference_year(edisgo_obj, df) is df
+
+    def test_get_reference_year_config_without_timeindex(self, tmp_path):
+        # config files without section 'timeindex' fall back to 2011
+        default_dir = os.path.join(os.path.dirname(tools.__file__), "..", "config")
+        for filename in os.listdir(default_dir):
+            if filename.endswith("_default.cfg"):
+                shutil.copy(
+                    os.path.join(default_dir, filename),
+                    tmp_path / filename.replace("_default", ""),
+                )
+        timeseries_cfg = tmp_path / "config_timeseries.cfg"
+        content = timeseries_cfg.read_text()
+        start = content.index("[timeindex]")
+        end = content.index("[", start + 1)
+        timeseries_cfg.write_text(content[:start] + content[end:])
+
+        config = Config(config_path=str(tmp_path))
+        assert config["timeindex"]["reference_year"] == 2011
+
+    def test_deprecated_year_helpers(self):
+        edisgo_obj = EDisGo(ding0_grid=pytest.ding0_test_network_path)
+        with pytest.deprecated_call():
+            assert tools.get_year_based_on_timeindex(edisgo_obj) is None
+        edisgo_obj.set_timeindex(pd.date_range("1/1/2011", periods=2, freq="H"))
+        with pytest.deprecated_call():
+            assert tools.get_year_based_on_timeindex(edisgo_obj) == 2011
+        with pytest.deprecated_call():
+            assert tools.get_year_based_on_scenario("eGon2035") == 2035
+
+    def test_validate_scenario(self):
+        # valid scenarios are returned unchanged
+        assert tools.validate_scenario("eGon2035") == "eGon2035"
+        assert tools.validate_scenario("eGon100RE") == "eGon100RE"
+
+        # invalid string
+        with pytest.raises(ValueError, match="invalid_scenario"):
+            tools.validate_scenario("invalid_scenario")
+
+        # None
+        with pytest.raises(ValueError, match="None"):
+            tools.validate_scenario(None)
+
+        # empty string
+        with pytest.raises(ValueError, match="Possible options"):
+            tools.validate_scenario("")
+
+        # custom valid set
+        assert tools.validate_scenario("foo", valid=("foo", "bar")) == "foo"
+        with pytest.raises(ValueError, match="Possible options"):
+            tools.validate_scenario("eGon2035", valid=("foo", "bar"))
