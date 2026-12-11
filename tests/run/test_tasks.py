@@ -237,6 +237,47 @@ class TestImportOverlyingGridData:
             edisgo_obj.timeseries.timeindex,
         )
 
+    def test_etrago_max_hours(self, edisgo_obj):
+        """
+        eTraGo gives the battery state of charge in p.u. of its own storage
+        capacity, so the storage units take over eTraGo's max_hours.
+        """
+        assert not (edisgo_obj.topology.storage_units_df.max_hours == 2.0).any()
+        ctx = self._ctx(
+            {"enabled": True, "source": "etrago"},
+            overlying_grid_data={"storage_units_max_hours": 2.0},
+        )
+        task_import_overlying_grid_data(edisgo_obj, ctx)
+        assert (edisgo_obj.topology.storage_units_df.max_hours == 2.0).all()
+
+    def test_csv_max_hours(self, edisgo_obj, tmp_path):
+        """storage_units_max_hours.csv holds the single value as eGo exports it."""
+        pd.Series({"storage_units_max_hours": 2.0}, name="value").to_csv(
+            tmp_path / "storage_units_max_hours.csv", header=True
+        )
+        ctx = self._ctx({"enabled": True, "source": "csv", "path": str(tmp_path)})
+        task_import_overlying_grid_data(edisgo_obj, ctx)
+        assert (edisgo_obj.topology.storage_units_df.max_hours == 2.0).all()
+
+    def test_csv_renewables_potential_with_one_carrier(self, edisgo_obj, tmp_path):
+        """
+        A renewables_potential.csv with a single carrier is read as a DataFrame
+        and sets the time series of the generators of that carrier.
+        """
+        timeindex = edisgo_obj.timeseries.timeindex
+        pd.DataFrame({"solar": [0.1, 0.2, 0.3]}, index=timeindex).to_csv(
+            tmp_path / "renewables_potential.csv"
+        )
+        ctx = self._ctx({"enabled": True, "source": "csv", "path": str(tmp_path)})
+        task_import_overlying_grid_data(edisgo_obj, ctx)
+
+        gens = edisgo_obj.topology.generators_df
+        solar = gens.index[gens.type == "solar"]
+        assert len(solar) > 0
+        ts = edisgo_obj.timeseries.generators_active_power.loc[timeindex, solar]
+        expected = np.outer([0.1, 0.2, 0.3], gens.loc[solar, "p_nom"])
+        np.testing.assert_allclose(ts.values, expected)
+
 
 def _grid_with_heat_pumps():
     """

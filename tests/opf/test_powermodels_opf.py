@@ -9,7 +9,10 @@ import pytest
 
 from edisgo import EDisGo
 from edisgo.opf.powermodels_opf import pm_optimize
-from edisgo.tools.tools import aggregate_district_heating_components
+from edisgo.tools.tools import (
+    aggregate_district_heating_components,
+    reduce_timeseries_data_to_given_timeindex,
+)
 
 
 class TestPowerModelsOPF:
@@ -685,6 +688,79 @@ class TestPmOptimizeIntervalSplit:
         # restored to the full reduced index
         assert edisgo_obj.dsm.p_max.index.equals(full)
         assert edisgo_obj.heat_pump.cop_df.index.equals(full)
+
+    def test_heat_storage_built_for_every_interval(self, monkeypatch):
+        """
+        Critical time steps can reduce the time index to disconnected intervals.
+        The thermal storage state of charge of the overlying grid then lacks the
+        end-of-period step of every interval but the last, and the OPF input of
+        each interval must still be built (openego/eDisGo#885).
+        """
+        import edisgo.opf.powermodels_opf as pmo
+
+        timeindex = pd.date_range("2011-01-01", periods=8, freq="h")
+        edisgo = EDisGo(ding0_grid=pytest.ding0_test_network_path, timeindex=timeindex)
+        topo = edisgo.topology
+        edisgo.set_time_series_manual(
+            generators_p=pd.DataFrame(
+                0.1, index=timeindex, columns=topo.generators_df.index
+            ),
+            loads_p=pd.DataFrame(0.1, index=timeindex, columns=topo.loads_df.index),
+            storage_units_p=pd.DataFrame(
+                0.0, index=timeindex, columns=topo.storage_units_df.index
+            ),
+        )
+        edisgo.set_time_series_reactive_power_control()
+        hps = [
+            edisgo.add_component(
+                comp_type="load",
+                type="heat_pump",
+                sector=sector,
+                district_heating_id=district_heating_id,
+                ts_active_power=pd.Series(0.1, index=timeindex),
+                ts_reactive_power="default",
+                bus=topo.buses_df.index[bus_i],
+                p_set=1.0,
+            )
+            for sector, district_heating_id, bus_i in (
+                ("individual_heating", None, 26),
+                ("district_heating", 130, 27),
+            )
+        ]
+        capacities = [2.0, 10.0]
+        edisgo.heat_pump.cop_df = pd.DataFrame(3.0, index=timeindex, columns=hps)
+        edisgo.heat_pump.heat_demand_df = pd.DataFrame(
+            1.0, index=timeindex, columns=hps
+        )
+        edisgo.heat_pump.thermal_storage_units_df = pd.DataFrame(
+            {"capacity": capacities, "efficiency": [1.0, 1.0]}, index=hps
+        )
+        # state of charge in p.u. as eTraGo gives it, incl. the end-of-period step
+        soc = pd.Series(
+            [i / 10 for i in range(9)],
+            index=pd.date_range("2011-01-01", periods=9, freq="h"),
+        )
+        edisgo.overlying_grid.thermal_storage_units_decentral_soc = soc
+        edisgo.overlying_grid.thermal_storage_units_central_soc = soc.to_frame("130")
+        # two intervals, 00:00-02:00 and 05:00-07:00
+        reduce_timeseries_data_to_given_timeindex(edisgo, timeindex[[0, 1, 2, 5, 6, 7]])
+        built = []
+
+        def fake_single(e, **kw):
+            pm, _ = e.to_powermodels(flexible_hps=kw["flexible_hps"])
+            built.append({s["name"]: s for s in pm["heat_storage"].values()})
+            e.opf_results.status = "OPTIMAL"
+
+        monkeypatch.setattr(pmo, "_pm_optimize_single", fake_single)
+        pmo.pm_optimize(edisgo, flexible_hps=np.array(hps))
+
+        assert len(built) == 2
+        for hp, capacity in zip(hps, capacities):
+            # state of charge in MWh at the start of each interval
+            assert built[0][hp]["soc_initial"] == pytest.approx(capacity * 0.0)
+            assert built[1][hp]["soc_initial"] == pytest.approx(capacity * 0.5)
+            # the end-of-period step of the last interval is in the data
+            assert built[1][hp]["soc_end"] == pytest.approx(capacity * 0.8)
 
 
 class TestJuliaSubprocessArguments:

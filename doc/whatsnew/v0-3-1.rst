@@ -118,8 +118,27 @@ Changes
   storage of 0 MWh in an eGo run and could not shift its operation. The storage for
   individual heating is split between the heat pumps by nominal power, for as many
   heat pumps as the capacity allows with at least 1 MWh per MW. The storage of a
-  district heating area goes to its heat pump as a whole. The OPF still treats
-  thermal storage units as lossless and limits their power to the capacity per hour
+  district heating area goes to its heat pump as a whole. The OPF still ignores the
+  efficiency of thermal storage units and limits their power to the capacity per
+  hour. Only a storage for individual heating has a standing loss, of 4 % per day
+* Fixed ``to_powermodels`` failing with a ``ValueError`` (``Shape of passed values is
+  (168, …), indices imply (169, …)``) for heat pumps with thermal storage on a time
+  index of several intervals, e.g. after ``select_critical_timesteps``. The state of
+  charge of the thermal storage units from the overlying grid lacks the end-of-period
+  step after every interval but the last. ``to_powermodels`` now aligns it onto the
+  time index plus that step, as for batteries, and where the step is missing takes the
+  last state of charge of the interval (openego/eDisGo#885)
+* ``import_overlying_grid_data`` sets ``max_hours`` of all storage units to
+  ``storage_units_max_hours`` from eTraGo, with ``source: etrago`` and from
+  ``storage_units_max_hours.csv`` with ``source: csv``. eTraGo gives the state of
+  charge of the batteries in p.u. of its own storage capacity. With the ``max_hours``
+  from egon-data (6 h) instead of eTraGo's (2 h for home batteries), the storage units
+  had three times the energy of eTraGo. This changes the storage capacity
+  ``p_nom * max_hours`` in the OPF and in the reference operation
+* The default of ``OverlyingGrid.renewables_potential`` is an empty DataFrame
+  instead of an empty Series. ``from_csv`` turned a ``renewables_potential.csv`` with
+  a single carrier into a Series, and setting the generator time series from it
+  raised ``'ts_generators' must either be a pandas DataFrame or 'oedb'``
 * Corrected the aggregated COP of a district heating area in
   :func:`~.tools.tools.aggregate_district_heating_components`. When the heat pump
   and the resistive heater of an area are merged, the COP of the combined component
