@@ -1,7 +1,7 @@
-Release v0.3.1
+Release v0.4.0
 ================
 
-Release date: not yet released
+Release date: December 11, 2026
 
 Changes
 -------
@@ -572,3 +572,35 @@ Changes
   :func:`~.io.powermodels_io.from_powermodels` logs a warning with the affected heat
   pumps, time steps and energy whenever a slack is used. Results of ``opf_version``
   1 and 3 with heat pumps change; rerun such calculations (openego/eDisGo#695)
+* Corrected the short-circuit losses ``P_k`` of the 1000 kVA MV/LV transformer in
+  ``equipment-parameters_LV_transformers.csv`` from 0.00105 MW to 0.0105 MW. They were
+  a factor of 10 too low, so a 1000 kVA transformer that eDisGo adds to the grid got a
+  resistance ``r_pu`` ten times too small. Power flow results and grid expansion
+  costs of grids where eDisGo adds such transformers change (openego/eDisGo#658)
+* Fixed several defects of the Julia OPF package ``eDisGo_OPF.jl``
+  (openego/eDisGo#810). The warm start from the SOC solution into the NC model
+  (``warm_start=True``) crashed every time with ``UndefVarError``, and with
+  ``opf_version`` 1 with ``KeyError("pgc")``; it now runs and seeds the variables of
+  all time steps. Heat storage units, heat pumps, charging points, DSM loads and
+  generators that are switched off or sit at a switched-off bus are now left out of
+  the model; before, a switched-off heat storage could still be dispatched.
+  ``opf_version`` 3 no longer prints two unlabelled numbers in every run. A
+  single-step OPF now also returns the energy of charging points to the middle of
+  their band at the end, and ``variable_line_loading_max`` reads the storage flag of
+  each time step instead of the first one; both had no effect in runs through
+  ``to_powermodels``
+* A Julia process that fails, is killed (e.g. when it runs out of memory) or ends
+  without a result now raises the new ``OPFProcessError`` with the return code,
+  instead of ``InfeasibleModelError: Julia process failed!``. ``InfeasibleModelError``
+  is now only raised when the solver finds no solution and carries the solver status
+  (e.g. ``INFEASIBLE`` or ``NUMERICAL_ERROR``).
+  :func:`~.opf.powermodels_opf.pm_optimize` stores this status, or
+  ``process_failed``, and the error message per interval in
+  ``opf_results.interval_results``. Code that catches ``InfeasibleModelError`` to
+  skip a grid no longer catches failed Julia processes (openego/eDisGo#790)
+* Removed the unused module ``edisgo.tools.powermodels_io``, an old PowerModels
+  converter that nothing imported and that differed from the converter in use,
+  ``edisgo.io.powermodels_io`` (openego/eDisGo#699)
+* Pinned ``geoalchemy2`` to 0.6.3. ``oedialect`` 0.1.1 needs ``geoalchemy2 < 0.7``,
+  and newer releases need SQLAlchemy 1.4 or later, while eDisGo still requires
+  ``sqlalchemy < 1.4``

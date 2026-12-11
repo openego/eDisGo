@@ -99,7 +99,7 @@ extras = {"dev": dev_requirements}
 
 setup(
     name="eDisGo",
-    version="0.3.0",
+    version="0.4.0",
     packages=find_packages(),
     url="https://github.com/openego/eDisGo",
     project_urls={

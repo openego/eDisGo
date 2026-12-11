@@ -15,8 +15,8 @@ abstract: >-
   storage and demand-side management with a multi-period optimal power flow.
 type: software
 license: AGPL-3.0-or-later
-version: 0.3.0
-date-released: "2026-08-03"
+version: 0.4.0
+date-released: "2026-12-11"
 repository-code: "https://github.com/openego/eDisGo"
 url: "https://edisgo.readthedocs.io/"
 keywords:
@@ -72,7 +72,14 @@ authors:
     affiliation: Reiner Lemoine Institut gGmbH
   - given-names: Santiago
     family-names: Infantino Moreno
+  - given-names: Jeremias
+    family-names: Donner
+    affiliation: Reiner Lemoine Institut gGmbH
+  - given-names: Clara
+    family-names: Büttner
+    affiliation: Hochschule Flensburg
   - given-names: Malte
     family-names: Scharf
   - given-names: Martin
     family-names: Soethe
+  - name: sapunyangkut

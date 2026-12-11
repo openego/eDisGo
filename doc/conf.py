@@ -250,6 +250,8 @@ linkcheck_ignore = [
     r"https://doi.org/10.1049/.*",
     # pandoc.org intermittently fails decompression in CI, link is correct
     r"https://pandoc.org",
+    # IOP Science returns 403 to the CI bot, link is correct
+    r"https://iopscience.iop.org/.*",
 ]
 
 # Add any paths that contain templates here, relative to this directory.
