@@ -5,3 +5,9 @@ Release date: not yet released
 
 Changes
 -------
+
+* The objective of ``opf_version`` 1 and 3 counted the line length twice in the
+  weight of the maximum line loading, so the weight grew with the square of the
+  length and LV lines, almost all shorter than 1 km, counted far less than MV lines.
+  The length now counts once, as in the formulation the OPF is based on
+  (openego/eDisGo#896). This changes the results of both versions

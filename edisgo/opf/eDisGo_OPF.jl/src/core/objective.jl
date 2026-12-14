@@ -88,22 +88,25 @@ end
 """
 Objective for `opf_version` 1 — Eq. (3.2 ii) of the eDisGo OPF formulation:
 minimise a weighted sum of line losses (`Σ ccm·r`) and the maximum line loading
-`ll` (weighted by `factor_ll`, scaled by branch cost × length) over the
-non-storage branches, plus the penalty `heat_slack_penalty` on the heat balance
-slacks (`phss`, `phps2`).
+`ll` (weighted by `factor_ll` and the branch `cost`) over the non-storage
+branches, plus the penalty `heat_slack_penalty` on the heat balance slacks
+(`phss`, `phps2`).
+
+The branch `cost` is already the cost of the whole branch: per-km cost × length
+for a line, the cost of one transformer for a transformer. It is the product
+`C·D` of Eq. (3.2 ii), so the length does not enter a second time.
 """
 function objective_min_line_loading_max(pm::AbstractBFModelEdisgo)
     nws = PowerModels.nw_ids(pm)
     ccm = Dict(n => PowerModels.var(pm, n, :ccm) for n in nws)
     r = Dict(n => Dict(i => get(branch, "br_r", 1.0) for (i,branch) in PowerModels.ref(pm, n, :branch))  for n in nws)
     ll = PowerModels.var(pm, 1, :ll)
-    l = Dict(n => Dict(i => get(branch, "length", 1.0) for (i,branch) in PowerModels.ref(pm, n, :branch)) for n in nws)
     c = Dict(n => Dict(i => get(branch, "cost", 1.0) for (i,branch) in PowerModels.ref(pm, n, :branch)) for n in nws)
     storage = Dict(i => get(branch, "storage", 1.0) for (i,branch) in PowerModels.ref(pm, 1, :branch))
     factor_ll = 0.1
     return JuMP.@objective(pm.model, Min,
         (1-factor_ll) * sum(sum(ccm[n][b] * r[n][b]  for (b,i,j) in PowerModels.ref(pm, n, :arcs_from)) for n in nws) # minimize line losses
-        + factor_ll * sum((ll[(b,i,j)]-1) * c[1][b] * l[1][b]  for (b,i,j) in PowerModels.ref(pm, 1, :arcs_from) if storage[b] == 0)  # minimize max line loading
+        + factor_ll * sum((ll[(b,i,j)]-1) * c[1][b]  for (b,i,j) in PowerModels.ref(pm, 1, :arcs_from) if storage[b] == 0)  # minimize max line loading
         + heat_slack_penalty(pm) # heat balance slacks
     )
 end
@@ -152,6 +155,10 @@ penalises the overlying-grid (HV) requirement slacks `phvs` (reduced weight for
 DSM). The curtailment `pgc` has no cost of its own; the "curt" requirement and the
 lower bound of its slack (`variable_slack_HV_requirements_real`) limit it. The
 heat balance slacks carry the penalty `heat_slack_penalty`.
+
+The line loading is weighted by the branch `cost` alone, as in version 1. The
+scale `factor_hv_slacks` of the HV slacks is still derived from `cost · length`
+of the most expensive branch.
 """
 function objective_min_line_loading_max_OG(pm::AbstractBFModelEdisgo)
     nws = PowerModels.nw_ids(pm)
@@ -170,7 +177,7 @@ function objective_min_line_loading_max_OG(pm::AbstractBFModelEdisgo)
     factor_hv_slacks = 7.5 *  exp10(floor(log10(maximum(0.01*parameters2)))+1)
     return JuMP.@objective(pm.model, Min,
         (1 - factor_ll) * sum(sum(ccm[n][b] * r[n][b]  for (b,i,j) in PowerModels.ref(pm, n, :arcs_from)) for n in nws) # minimize line losses
-        + factor_ll * sum((ll[(b,i,j)]-1) * c[1][b] * l[1][b]  for (b,i,j) in PowerModels.ref(pm, 1, :arcs_from) if storage[b] == 0)  # minimize max line loading
+        + factor_ll * sum((ll[(b,i,j)]-1) * c[1][b]  for (b,i,j) in PowerModels.ref(pm, 1, :arcs_from) if storage[b] == 0)  # minimize max line loading
         + factor_hv_slacks * sum(sum(phvs[n][i]^2 for (i, flex) in PowerModels.ref(pm, n, :HV_requirements) if flex["name"]!= "dsm") for n in nws)  #
         + factor_hv_slacks * 1e-1 * sum(sum(phvs[n][i]^2 for (i, flex) in PowerModels.ref(pm, n, :HV_requirements) if flex["name"]== "dsm") for n in nws) #
         + heat_slack_penalty(pm) # heat balance slacks
