@@ -157,21 +157,23 @@ lower bound of its slack (`variable_slack_HV_requirements_real`) limit it. The
 heat balance slacks carry the penalty `heat_slack_penalty`.
 
 The line loading is weighted by the branch `cost` alone, as in version 1. The
-scale `factor_hv_slacks` of the HV slacks is still derived from `cost · length`
-of the most expensive branch.
+scale `factor_hv_slacks` of the HV slacks is derived from the same weight, the
+`cost` of the most expensive branch, so that it lies one to two orders of
+magnitude above the largest line loading weight.
 """
 function objective_min_line_loading_max_OG(pm::AbstractBFModelEdisgo)
     nws = PowerModels.nw_ids(pm)
     ccm = Dict(n => PowerModels.var(pm, n, :ccm) for n in nws)
     r = Dict(n => Dict(i => get(branch, "br_r", 1.0) for (i,branch) in PowerModels.ref(pm, n, :branch))  for n in nws)
     ll = PowerModels.var(pm, 1, :ll)
-    l = Dict(n => Dict(i => get(branch, "length", 1.0) for (i,branch) in PowerModels.ref(pm, n, :branch)) for n in nws)
     c = Dict(n => Dict(i => get(branch, "cost", 1.0) for (i,branch) in PowerModels.ref(pm, n, :branch)) for n in nws)
     storage = Dict(i => get(branch, "storage", 1.0) for (i,branch) in PowerModels.ref(pm, 1, :branch))
     phvs = Dict(n => PowerModels.var(pm, n, :phvs) for n in nws)
     parameters = [r[1][i] for i in keys(r[1])]
     parameters = parameters[parameters .>0]
-    parameters2 = [l[1][i]*c[1][i] for i in keys(c[1])]
+    # `cost` is already the cost of the whole branch, so the length does not
+    # enter a second time (as in the line loading term)
+    parameters2 = [c[1][i] for i in keys(c[1])]
     parameters2 = parameters2[parameters2 .>0]
     factor_ll = 0.01
     factor_hv_slacks = 7.5 *  exp10(floor(log10(maximum(0.01*parameters2)))+1)

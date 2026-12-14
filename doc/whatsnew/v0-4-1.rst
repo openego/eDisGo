@@ -19,3 +19,10 @@ Changes
   plants followed the dispatch of the biomass plants without heat. Generators
   without a matching carrier keep their time series, and a warning names them.
   This changes the results of all runs with eTraGo data, from eTraGo or from CSV
+* The scale ``factor_hv_slacks`` of the overlying-grid slacks in ``opf_version`` 3
+  is derived from the cost of the most expensive branch alone, like the weight of
+  the maximum line loading since openego/eDisGo#896. It counted the line length a
+  second time, so a single long line raised the factor by one or two orders of
+  magnitude, and the overlying-grid requirements were enforced more strictly in
+  grids with long lines. The factor is now 75 in the eGon grids 33128 and 31994
+  (before 7 500 and 750). This changes the results of ``opf_version`` 3
