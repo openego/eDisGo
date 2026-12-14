@@ -1,3 +1,13 @@
+# This file is part of eDisGo (Electrical Distribution Grid Optimization),
+# a Python package for analyzing flexibility options in distribution grids.
+#
+# Copyright (c) Reiner Lemoine Institut gGmbH
+# Contributors are listed in the version control history:
+# https://github.com/openego/eDisGo/
+#
+# Documentation: https://edisgo.readthedocs.io/
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """
 Input/output tasks — persisting results and ingesting external data.
 
@@ -360,6 +370,85 @@ def set_thermal_storage_units(edisgo, values, logger):
     )
 
 
+def etrago_carriers(generators_df):
+    """
+    eTraGo carrier of each generator, as eGo names the dispatch columns.
+
+    eDisGo keeps the carrier of the eGon database as generator type and marks CHP
+    plants by their thermal capacity ``p_nom_th``. eGo merges the CHP carriers to
+    ``gas_CHP`` and ``biomass_CHP`` and the hydro carriers to ``run_of_river``
+    (see ``get_etrago_results_per_bus`` in eGo).
+
+    Parameters
+    ----------
+    generators_df : :pandas:`pandas.DataFrame<DataFrame>`
+        Generators as in :attr:`~.network.topology.Topology.generators_df`.
+
+    Returns
+    -------
+    :pandas:`pandas.Series<Series>`
+        Carrier per generator.
+
+    """
+    carriers = generators_df["type"].copy()
+    if "p_nom_th" in generators_df.columns:
+        chp = generators_df["p_nom_th"].notna()
+    else:
+        chp = pd.Series(False, index=generators_df.index)
+    carriers[chp & carriers.isin(["gas", "gas extended", "oil", "others"])] = "gas_CHP"
+    carriers[chp & (carriers == "biomass")] = "biomass_CHP"
+    carriers[carriers.isin(["water", "reservoir"])] = "run_of_river"
+    carriers[carriers == "conventional"] = "others"
+    return carriers
+
+
+def dispatchable_generators_active_power(edisgo, dispatch_per_carrier, logger):
+    """
+    Active power of each dispatchable generator from the eTraGo dispatch.
+
+    Parameters
+    ----------
+    edisgo : edisgo.EDisGo
+    dispatch_per_carrier : :pandas:`pandas.DataFrame<DataFrame>`
+        Dispatch in p.u. of the nominal power, one column per eTraGo carrier. A
+        column "other" is used for all generators without a column of their own.
+    logger : logging.Logger
+
+    Returns
+    -------
+    :pandas:`pandas.DataFrame<DataFrame>`
+        Active power in MW, one column per generator. Generators without a
+        matching carrier are left out, and a warning names them.
+
+    """
+    gens = edisgo.topology.generators_df
+    gens = gens[~gens.type.isin(["solar", "wind"])]
+    carriers = etrago_carriers(gens)
+    # as in TimeSeries.predefined_dispatchable_generators_by_technology, a column
+    # "other" applies to all generators without a column of their own
+    if "other" in dispatch_per_carrier.columns:
+        carriers = carriers.where(carriers.isin(dispatch_per_carrier.columns), "other")
+    matched = carriers.isin(dispatch_per_carrier.columns)
+    if not matched.all():
+        missing = gens.loc[~matched]
+        logger.warning(
+            f"eTraGo gives no dispatch for {len(missing)} dispatchable generators "
+            f"({missing.p_nom.sum():.3f} MW, carriers "
+            f"{sorted(carriers[~matched].unique())}). They keep their previous "
+            "time series."
+        )
+    unused = set(dispatch_per_carrier.columns) - set(carriers)
+    if unused:
+        logger.warning(
+            f"eTraGo gives dispatch for the carriers {sorted(unused)}, but this "
+            "grid has no generators of them."
+        )
+    gens = gens[matched]
+    active_power = dispatch_per_carrier[carriers[matched]] * gens.p_nom.values
+    active_power.columns = gens.index
+    return active_power
+
+
 @register_task("import_overlying_grid_data", provides={"overlying_grid"})
 def task_import_overlying_grid_data(edisgo, ctx, *, overlying_grid_path=None):
     """
@@ -376,7 +465,9 @@ def task_import_overlying_grid_data(edisgo, ctx, *, overlying_grid_path=None):
     :func:`edisgo.run.run_edisgo`, via
     :meth:`~.network.overlying_grid.OverlyingGrid.from_etrago`. Sets
     overlying-grid attributes and dispatchable/fluctuating generator
-    time series from it, the ``max_hours`` of all storage units from
+    time series from it (dispatchable generators by their eTraGo carrier,
+    see :func:`dispatchable_generators_active_power`), the ``max_hours`` of
+    all storage units from
     ``storage_units_max_hours`` and the thermal storage units from the
     ``thermal_storage_*_capacity`` and ``_efficiency`` keys (see
     :func:`set_thermal_storage_units`).
@@ -478,8 +569,10 @@ def task_import_overlying_grid_data(edisgo, ctx, *, overlying_grid_path=None):
     disp_ts = edisgo.overlying_grid.dispatchable_generators_active_power
     pot_ts = edisgo.overlying_grid.renewables_potential
     if disp_ts is not None and not disp_ts.empty:
-        edisgo.set_time_series_active_power_predefined(
-            dispatchable_generators_ts=disp_ts,
+        edisgo.set_time_series_manual(
+            generators_p=dispatchable_generators_active_power(
+                edisgo, disp_ts, ctx.logger
+            )
         )
     if pot_ts is not None and not pot_ts.empty:
         edisgo.set_time_series_active_power_predefined(
