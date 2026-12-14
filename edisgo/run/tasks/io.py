@@ -366,7 +366,8 @@ def etrago_carriers(generators_df):
 
     eDisGo keeps the carrier of the eGon database as generator type and marks CHP
     plants by their thermal capacity ``p_nom_th``. eGo merges the CHP carriers to
-    ``gas_CHP`` and ``biomass_CHP`` and names hydro ``run_of_river``.
+    ``gas_CHP`` and ``biomass_CHP`` and the hydro carriers to ``run_of_river``
+    (see ``get_etrago_results_per_bus`` in eGo).
 
     Parameters
     ----------
@@ -386,7 +387,7 @@ def etrago_carriers(generators_df):
         chp = pd.Series(False, index=generators_df.index)
     carriers[chp & carriers.isin(["gas", "gas extended", "oil", "others"])] = "gas_CHP"
     carriers[chp & (carriers == "biomass")] = "biomass_CHP"
-    carriers[carriers == "water"] = "run_of_river"
+    carriers[carriers.isin(["water", "reservoir"])] = "run_of_river"
     carriers[carriers == "conventional"] = "others"
     return carriers
 

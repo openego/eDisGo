@@ -278,6 +278,111 @@ class TestImportOverlyingGridData:
         expected = np.outer([0.1, 0.2, 0.3], gens.loc[solar, "p_nom"])
         np.testing.assert_allclose(ts.values, expected)
 
+    @staticmethod
+    def _add_dispatchable_generators(edisgo):
+        """
+        Adds generators of the types the eGon generator import gives, at 0.7 p.u.
+        as after task oedb_ts with ``dispatchable: {other: 0.7}``. CHP plants
+        have a thermal capacity.
+        """
+        timeindex = edisgo.timeseries.timeindex
+        names = {}
+        for gen_type, p_nom_th in (
+            ("gas extended", 1.2),
+            ("biomass", 0.6),
+            ("biomass", None),
+            ("water", None),
+            ("reservoir", None),
+            ("hydrogen", None),
+        ):
+            name = edisgo.add_component(
+                comp_type="generator",
+                ts_active_power=pd.Series(0.7 * 0.5, index=timeindex),
+                ts_reactive_power="default",
+                bus=edisgo.topology.buses_df.index[28],
+                p_nom=0.5,
+                generator_type=gen_type,
+                p_nom_th=p_nom_th,
+            )
+            chp = "CHP" if p_nom_th else "no CHP"
+            names[f"{gen_type}, {chp}"] = name
+        return names
+
+    @pytest.mark.parametrize("source", ["etrago", "csv"])
+    def test_dispatchable_generators_follow_their_etrago_carrier(
+        self, edisgo_obj, tmp_path, source
+    ):
+        """
+        eGo hands over the dispatch per eTraGo carrier. Each generator follows the
+        carrier eGo merges its eTraGo generators into: CHP plants gas_CHP or
+        biomass_CHP, hydro plants run_of_river. The gas plant without heat of the
+        test grid follows gas.
+        """
+        names = self._add_dispatchable_generators(edisgo_obj)
+        timeindex = edisgo_obj.timeseries.timeindex
+        dispatch = pd.DataFrame(
+            {
+                "gas": [0.1, 0.2, 0.3],
+                "gas_CHP": [0.2, 0.3, 0.4],
+                "biomass_CHP": [0.3, 0.4, 0.5],
+                "biomass": [0.4, 0.5, 0.6],
+                "run_of_river": [0.5, 0.6, 0.7],
+            },
+            index=timeindex,
+        )
+        if source == "csv":
+            dispatch.to_csv(tmp_path / "dispatchable_generators_active_power.csv")
+            ctx = self._ctx({"enabled": True, "source": "csv", "path": str(tmp_path)})
+        else:
+            ctx = self._ctx(
+                {"enabled": True, "source": "etrago"},
+                overlying_grid_data={"dispatchable_generators_active_power": dispatch},
+            )
+
+        task_import_overlying_grid_data(edisgo_obj, ctx)
+
+        gens = edisgo_obj.topology.generators_df
+        ts = edisgo_obj.timeseries.generators_active_power
+        gas = gens.index[gens.type == "gas"][0]
+        for name, carrier in (
+            (gas, "gas"),
+            (names["gas extended, CHP"], "gas_CHP"),
+            (names["biomass, CHP"], "biomass_CHP"),
+            (names["biomass, no CHP"], "biomass"),
+            (names["water, no CHP"], "run_of_river"),
+            (names["reservoir, no CHP"], "run_of_river"),
+        ):
+            np.testing.assert_allclose(
+                ts.loc[timeindex, name], dispatch[carrier] * gens.at[name, "p_nom"]
+            )
+
+    def test_dispatchable_generators_without_carrier_keep_time_series(
+        self, edisgo_obj, caplog
+    ):
+        """
+        A generator whose carrier eTraGo gives no dispatch for keeps its time
+        series, and a warning names the carrier. So does a carrier without
+        generators in the grid.
+        """
+        names = self._add_dispatchable_generators(edisgo_obj)
+        hydrogen = names["hydrogen, no CHP"]
+        before = edisgo_obj.timeseries.generators_active_power[hydrogen].copy()
+        dispatch = pd.DataFrame(
+            {"run_of_river": 0.5, "oil": 0.2}, index=edisgo_obj.timeseries.timeindex
+        )
+        ctx = self._ctx(
+            {"enabled": True, "source": "etrago"},
+            overlying_grid_data={"dispatchable_generators_active_power": dispatch},
+        )
+
+        with caplog.at_level(logging.WARNING):
+            task_import_overlying_grid_data(edisgo_obj, ctx)
+
+        ts = edisgo_obj.timeseries.generators_active_power
+        pd.testing.assert_series_equal(ts[hydrogen], before)
+        assert "'hydrogen'" in caplog.text
+        assert "'oil'" in caplog.text
+
 
 def _grid_with_heat_pumps():
     """
