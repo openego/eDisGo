@@ -1,3 +1,13 @@
+# This file is part of eDisGo (Electrical Distribution Grid Optimization),
+# a Python package for analyzing flexibility options in distribution grids.
+#
+# Copyright (c) Reiner Lemoine Institut gGmbH
+# Contributors are listed in the version control history:
+# https://github.com/openego/eDisGo/
+#
+# Documentation: https://edisgo.readthedocs.io/
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """
 Input/output tasks — persisting results and ingesting external data.
 
@@ -455,7 +465,9 @@ def task_import_overlying_grid_data(edisgo, ctx, *, overlying_grid_path=None):
     :func:`edisgo.run.run_edisgo`, via
     :meth:`~.network.overlying_grid.OverlyingGrid.from_etrago`. Sets
     overlying-grid attributes and dispatchable/fluctuating generator
-    time series from it, the ``max_hours`` of all storage units from
+    time series from it (dispatchable generators by their eTraGo carrier,
+    see :func:`dispatchable_generators_active_power`), the ``max_hours`` of
+    all storage units from
     ``storage_units_max_hours`` and the thermal storage units from the
     ``thermal_storage_*_capacity`` and ``_efficiency`` keys (see
     :func:`set_thermal_storage_units`).

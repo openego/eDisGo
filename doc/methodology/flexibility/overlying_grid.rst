@@ -32,6 +32,14 @@ grid, such as:
   ``feedin_district_heating`` — the corresponding central power-to-heat / district-heating
   requirements.
 
+It also holds the generator time series of the overlying grid in p.u. of the nominal
+power: ``renewables_potential``, the feed-in potential of PV and wind, and
+``dispatchable_generators_active_power``, the dispatch of all other generators. The
+run task ``import_overlying_grid_data`` sets the time series of the generators from
+them. Each dispatchable generator gets the dispatch of its eTraGo carrier: CHP plants,
+marked by ``p_nom_th``, follow ``gas_CHP`` or ``biomass_CHP``, hydro plants
+``run_of_river``.
+
 The helper
 :py:func:`~edisgo.network.overlying_grid.distribute_overlying_grid_requirements`
 returns a new EDisGo object in which these aggregate requirements are distributed onto
