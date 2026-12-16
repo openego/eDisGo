@@ -1588,3 +1588,465 @@ def _query_charging_processes_from_oedb(
         ev_trips_df = pd.read_sql(sql=query.statement, con=engine)
 
     return pool, ev_trips_df
+
+
+#: Scenarios whose electromobility data is imported from the reGon tables
+#: ``demand.egon_ev_mit_lgv_*`` instead of the eGon tables.
+REGON_SCENARIOS = ("status2024", "reGon2037", "reGon2045")
+
+#: eDisGo sector of charging points by use case of the reGon charging locations.
+#: Same mapping as used by ding0 to integrate charging points from reGon-data.
+REGON_CHARGING_POINT_SECTORS = {
+    "home_detached": "home",
+    "home_apartment": "home",
+    "work": "work",
+    "depot": "work",
+    "street": "public",
+    "retail": "public",
+    "urban_fast": "hpc",
+    "highway_fast": "hpc",
+}
+
+#: Use cases of home charging locations, which are aggregated per building.
+REGON_HOME_USE_CASES = ("home_detached", "home_apartment")
+
+
+def import_electromobility_from_regon(
+    edisgo_obj: EDisGo,
+    scenario: str,
+    engine: Engine,
+    **kwargs,
+):
+    """
+    Imports and integrates electromobility data of a reGon scenario.
+
+    In contrast to the eGon scenarios, charging locations in reGon-data are already
+    assigned to an MV grid and a voltage level, so that charging demand does not
+    need to be distributed to potential charging parks. Each charging location is
+    a charging park, except for home charging locations in voltage level 7, which
+    are aggregated per building as done by ding0: each is assigned to the nearest
+    building of the grid within `max_distance_home`.
+
+    Charging points already in the grid (e.g. from ding0) are matched with the
+    charging parks of the scenario using
+    :func:`~.tools.component_matching.match_components`: other charging points by
+    their `source_id` ("charging_location_<location_id>"), home charging points by
+    their building. Matched charging points keep their grid connection and get the
+    nominal power of the scenario, charging points not in the scenario are removed
+    and new charging parks are integrated.
+
+    The charging time series are not set in this function, see
+    :attr:`~.EDisGo.apply_charging_strategy`.
+
+    Parameters
+    ----------
+    edisgo_obj : :class:`~.EDisGo`
+    scenario : str
+        Scenario for which to import electromobility data. Possible options are
+        'status2024', 'reGon2037' and 'reGon2045'.
+    engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
+        Database engine.
+
+    Other Parameters
+    ----------------
+    mode_parking_times : str
+        If "frugal", only charging processes with a charging demand are imported.
+        Default: "frugal".
+    max_distance_home : float
+        Maximum distance in m between a home charging location and the building it
+        is assigned to. Default: 50 (as in ding0).
+
+    """
+    from edisgo.tools.component_matching import STATUS_NEW, match_components
+
+    if scenario not in REGON_SCENARIOS:
+        raise ValueError(
+            f"Scenario '{scenario}' is not a reGon scenario. Possible options are "
+            f"{list(REGON_SCENARIOS)}."
+        )
+
+    locations_gdf = _query_regon_charging_locations(
+        edisgo_obj=edisgo_obj, scenario=scenario, engine=engine
+    )
+    parks_gdf, location_to_park = _regon_charging_parks(
+        edisgo_obj, locations_gdf, kwargs.get("max_distance_home", 50)
+    )
+
+    # match charging points in grid with charging parks of the scenario; charging
+    # points with a source ID not stemming from a reGon charging location (e.g. bus
+    # depots added by ding0) are not part of this data and are therefore kept
+    cps_df = edisgo_obj.topology.charging_points_df
+    if "source_id" in cps_df.columns:
+        cps_df = cps_df[
+            cps_df.source_id.isna()
+            | cps_df.source_id.astype(str).str.startswith("charging_location_")
+        ]
+    existing = pd.DataFrame(
+        {"match_id": _regon_match_id(cps_df), "p_set": cps_df.p_set},
+        index=cps_df.index,
+    )
+    new = pd.DataFrame(
+        {"match_id": parks_gdf.match_id, "p_set": parks_gdf.p_set},
+        index=parks_gdf.index,
+    )
+    matching = match_components(existing, new, id_col="match_id", p_col="p_set")
+    for status, df in matching.groupby("status"):
+        logger.info(f"Charging points {status}: {len(df)}")
+
+    # removed charging points
+    for name in matching.loc[matching.new.isna(), "existing"]:
+        edisgo_obj.remove_component("load", name)
+    # charging points in grid and scenario keep grid connection
+    kept = matching.dropna(subset=["existing", "new"])
+    edisgo_obj.topology._loads_df.loc[kept.existing, "p_set"] = kept.p_new.values
+    park_to_edisgo_id = dict(zip(kept.new, kept.existing))
+    # new charging parks
+    for park_id in matching.loc[matching.status == STATUS_NEW, "new"]:
+        park_to_edisgo_id[park_id] = _integrate_regon_charging_park(
+            edisgo_obj, parks_gdf.loc[park_id]
+        )
+
+    integrated_parks = pd.Series(park_to_edisgo_id, dtype=object)
+    # park IDs may have become float due to NaN values in the matching
+    integrated_parks.index = integrated_parks.index.astype(parks_gdf.index.dtype)
+    edisgo_obj.electromobility.integrated_charging_parks_df = pd.DataFrame(
+        {"edisgo_id": integrated_parks}
+    ).sort_index()
+    edisgo_obj.electromobility.potential_charging_parks_gdf = parks_gdf.loc[
+        :, ["ags", "use_case", "user_centric_weight", "geometry"]
+    ]
+    edisgo_obj.electromobility.charging_processes_df = charging_processes_from_regon(
+        scenario=scenario,
+        engine=engine,
+        location_to_park=location_to_park,
+        mode_parking_times=kwargs.get("mode_parking_times", "frugal"),
+    )
+    edisgo_obj.electromobility.simbev_config_df = simbev_config_from_regon(
+        scenario=scenario, engine=engine
+    )
+
+
+def _regon_match_id(cps_df: pd.DataFrame) -> pd.Series:
+    """
+    ID to match charging points in the grid with reGon charging parks.
+
+    Charging points with a source ID get it as ID, home charging points without
+    source ID get "building_<building_id>".
+
+    """
+    match_id = pd.Series(np.nan, index=cps_df.index, dtype=object)
+    if "source_id" in cps_df.columns:
+        match_id = cps_df.source_id.astype(object).where(cps_df.source_id.notna())
+    if "building_id" in cps_df.columns:
+        home = match_id.isna() & cps_df.building_id.notna() & (cps_df.sector == "home")
+        match_id[home] = "building_" + cps_df.loc[home, "building_id"].astype(
+            "int64"
+        ).astype(str)
+    return match_id
+
+
+def _regon_charging_parks(
+    edisgo_obj: EDisGo, locations_gdf: gpd.GeoDataFrame, max_distance_home: float
+):
+    """
+    Charging parks of reGon charging locations.
+
+    Home charging locations in voltage level 7 are assigned to the nearest building
+    of the grid within `max_distance_home` and aggregated per building, as done by
+    ding0. The charging park of a building gets the smallest location ID of its
+    locations as ID. All other locations, including home locations without building
+    within `max_distance_home`, are charging parks of their own.
+
+    Returns
+    -------
+    parks_gdf : :geopandas:`geopandas.GeoDataFrame<GeoDataFrame>`
+        Index: charging park ID. Columns: ags, use_case (eDisGo sector),
+        user_centric_weight, geometry (in the CRS of the grid), p_set in MW,
+        voltage_level, building_id, source_id, location_use_case and match_id.
+    location_to_park : :pandas:`pandas.Series<Series>`
+        Charging park ID per location ID.
+
+    """
+    gdf = locations_gdf.assign(
+        p_set=locations_gdf.charging_points
+        * locations_gdf.average_charging_capacity
+        / 1e3,
+        building_id=np.nan,
+    )
+    unknown = sorted(set(gdf.use_case) - set(REGON_CHARGING_POINT_SECTORS))
+    if unknown:
+        raise ValueError(f"Unknown use cases of charging locations: {unknown}.")
+
+    # assign home charging locations to nearest building
+    loads = edisgo_obj.topology.loads_df.dropna(subset=["building_id"])
+    buildings = loads.drop_duplicates("building_id")
+    buses = edisgo_obj.topology.buses_df.loc[buildings.bus]
+    buildings_gdf = gpd.GeoDataFrame(
+        {"building_id": buildings.building_id.astype("int64").to_numpy()},
+        geometry=gpd.points_from_xy(buses.x, buses.y),
+        crs=edisgo_obj.topology.grid_district["srid"],
+    ).to_crs(gdf.crs)
+    is_home = gdf.use_case.isin(REGON_HOME_USE_CASES) & (gdf.voltage_level == 7)
+    if is_home.any() and not buildings_gdf.empty:
+        assigned = gpd.sjoin_nearest(
+            gdf.loc[is_home, ["geometry"]],
+            buildings_gdf,
+            max_distance=max_distance_home,
+            how="inner",
+        )
+        # in case of equal distance take building with smallest ID
+        assigned = (
+            assigned.rename_axis("location_id")
+            .reset_index()
+            .sort_values(["location_id", "building_id"])
+            .drop_duplicates("location_id")
+            .set_index("location_id")
+        )
+        gdf.loc[assigned.index, "building_id"] = assigned.building_id
+
+    in_building = gdf.building_id.notna()
+    location_to_park = pd.Series(gdf.index, index=gdf.index)
+    location_to_park[in_building] = (
+        gdf[in_building]
+        .reset_index()
+        .groupby("building_id")
+        .location_id.transform("min")
+        .to_numpy()
+    )
+
+    home = gdf[in_building].groupby(location_to_park[in_building])
+    home_parks = gdf.loc[home.p_set.sum().index].assign(
+        p_set=home.p_set.sum(), source_id=np.nan
+    )
+    home_parks["match_id"] = "building_" + home_parks.building_id.astype(
+        "int64"
+    ).astype(str)
+    other_parks = gdf[~in_building].assign(
+        source_id="charging_location_" + gdf[~in_building].index.astype(str)
+    )
+    other_parks["match_id"] = other_parks.source_id
+
+    parks_gdf = pd.concat([home_parks, other_parks]).sort_index()
+    parks_gdf = parks_gdf.assign(
+        ags=0,
+        location_use_case=parks_gdf.use_case,
+        use_case=parks_gdf.use_case.map(REGON_CHARGING_POINT_SECTORS),
+        user_centric_weight=np.nan,
+    )
+    parks_gdf = parks_gdf.rename_axis(None).to_crs(
+        edisgo_obj.topology.grid_district["srid"]
+    )
+    return parks_gdf, location_to_park
+
+
+def _integrate_regon_charging_park(edisgo_obj: EDisGo, park: pd.Series) -> str:
+    """Integrates a new reGon charging park and returns its name in the grid."""
+    attributes = {
+        "sector": park.use_case,
+        "use_case": park.location_use_case,
+        "p_set": park.p_set,
+    }
+    if pd.notna(park.building_id):
+        # home charging park is connected to the bus of its building, as in ding0
+        loads_df = edisgo_obj.topology.loads_df
+        bus = loads_df.loc[loads_df.building_id == park.building_id, "bus"].iat[0]
+        return edisgo_obj.topology.add_load(
+            bus=bus,
+            type="charging_point",
+            building_id=int(park.building_id),
+            **attributes,
+        )
+    return edisgo_obj.integrate_component_based_on_geolocation(
+        comp_type="charging_point",
+        geolocation=park.geometry,
+        voltage_level=int(park.voltage_level),
+        add_ts=False,
+        source_id=park.source_id,
+        **attributes,
+    )
+
+
+def _query_regon_charging_locations(
+    edisgo_obj: EDisGo, scenario: str, engine: Engine
+) -> gpd.GeoDataFrame:
+    """Query the reGon charging locations of the grid."""
+    config = Config()
+    (charging_location,) = config.import_tables_from_oep(
+        engine, ["egon_ev_mit_lgv_charging_location"], "demand"
+    )
+
+    with session_scope_egon_data(engine) as session:
+        srid = get_srid_of_db_table(session, charging_location.geom)
+        query = session.query(
+            charging_location.location_id,
+            charging_location.use_case,
+            charging_location.charging_points,
+            charging_location.average_charging_capacity,
+            charging_location.voltage_level,
+            charging_location.geom,
+        ).filter(
+            charging_location.scenario == scenario,
+            charging_location.mv_grid_id == edisgo_obj.topology.id,
+        )
+
+        return gpd.read_postgis(
+            sql=query.statement,
+            con=query.session.bind,
+            geom_col="geom",
+            crs=f"EPSG:{srid}",
+            index_col="location_id",
+        ).rename_geometry("geometry")
+
+
+def charging_processes_from_regon(
+    scenario: str,
+    engine: Engine,
+    location_to_park: pd.Series,
+    mode_parking_times: str = "frugal",
+) -> pd.DataFrame:
+    """
+    Gets :attr:`~.network.electromobility.Electromobility.charging_processes_df`
+    of the given reGon charging locations.
+
+    Parameters
+    ----------
+    scenario : str
+        reGon scenario, see :func:`import_electromobility_from_regon`.
+    engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
+        Database engine.
+    location_to_park : :pandas:`pandas.Series<Series>`
+        Charging park ID (values) per charging location ID (index). Only charging
+        processes of these locations are imported.
+    mode_parking_times : str
+        If "frugal", only charging processes with a charging demand are imported.
+        Default: "frugal".
+
+    Returns
+    --------
+    :pandas:`pandas.DataFrame<DataFrame>`
+        See :attr:`~.network.electromobility.Electromobility.charging_processes_df`
+        for more information. Column use_case contains the eDisGo sector of the
+        charging process, see :attr:`REGON_CHARGING_POINT_SECTORS`.
+
+    """
+    df = _query_regon_charging_processes(
+        scenario=scenario,
+        engine=engine,
+        location_ids=location_to_park.index.tolist(),
+        mode_parking_times=mode_parking_times,
+    )
+    unknown = sorted(set(df.use_case) - set(REGON_CHARGING_POINT_SECTORS))
+    if unknown:
+        raise ValueError(f"Unknown use cases of charging processes: {unknown}.")
+
+    return sort_charging_processes(
+        df.assign(
+            ags=0,
+            use_case=df.use_case.map(REGON_CHARGING_POINT_SECTORS),
+            park_time_timesteps=df.park_end_timesteps - df.park_start_timesteps + 1,
+            charging_park_id=df.location_id.map(location_to_park),
+            charging_point_id=np.nan,
+        )
+        .drop(columns="location_id")
+        .astype(DTYPES["charging_processes_df"])
+    )
+
+
+def _query_regon_charging_processes(
+    scenario: str,
+    engine: Engine,
+    location_ids: list,
+    mode_parking_times: str = "frugal",
+) -> pd.DataFrame:
+    """Query the charging processes of reGon charging locations."""
+    from sqlalchemy import func
+
+    config = Config()
+    location_events, trip = config.import_tables_from_oep(
+        engine,
+        ["egon_ev_mit_lgv_location_events", "egon_ev_mit_lgv_trip"],
+        "demand",
+    )
+
+    with session_scope_egon_data(engine) as session:
+        events = (
+            session.query(
+                location_events.location_id,
+                func.unnest(location_events.event_ids).label("event_id"),
+            )
+            .filter(
+                location_events.scenario == scenario,
+                location_events.location_id.in_(location_ids),
+            )
+            .subquery()
+        )
+        query = (
+            session.query(
+                events.c.location_id,
+                trip.ev_id.label("car_id"),
+                trip.use_case,
+                trip.location.label("destination"),
+                trip.charging_capacity_nominal.label("nominal_charging_capacity_kW"),
+                trip.charging_capacity_grid.label("grid_charging_capacity_kW"),
+                trip.charging_demand.label("chargingdemand_kWh"),
+                trip.park_start.label("park_start_timesteps"),
+                trip.park_end.label("park_end_timesteps"),
+            )
+            .join(events, trip.event_id == events.c.event_id)
+            .filter(trip.scenario == scenario)
+        )
+        if mode_parking_times == "frugal":
+            query = query.filter(trip.charging_demand > 0)
+
+        return pd.read_sql(sql=query.statement, con=query.session.bind)
+
+
+def simbev_config_from_regon(scenario: str, engine: Engine) -> pd.DataFrame:
+    """
+    Gets :attr:`~.network.electromobility.Electromobility.simbev_config_df` of a
+    reGon scenario from ``demand.egon_ev_mit_lgv_metadata``.
+
+    Columns regio_type, grid_timeseries and grid_timeseries_by_usecase are not
+    given in reGon-data and set to NaN.
+
+    """
+    config = _query_regon_simbev_config(scenario=scenario, engine=engine)
+    if isinstance(config, str):
+        config = json.loads(config)
+    basic = config["config"]["basic"]
+    start_date = pd.Timestamp(basic["start_date"])
+    end_date = pd.Timestamp(basic["end_date"])
+    return pd.DataFrame(
+        {
+            "regio_type": [np.nan],
+            "eta_cp": [float(basic["eta_cp"])],
+            "stepsize": [int(basic["stepsize"])],
+            "start_date": [start_date],
+            "end_date": [end_date],
+            "soc_min": [float(basic["soc_min"])],
+            "grid_timeseries": [np.nan],
+            "grid_timeseries_by_usecase": [np.nan],
+            "days": [(end_date - start_date).days + 1],
+        }
+    )
+
+
+def _query_regon_simbev_config(scenario: str, engine: Engine):
+    """Query the SimBEV configuration of a reGon scenario."""
+    config = Config()
+    (metadata,) = config.import_tables_from_oep(
+        engine, ["egon_ev_mit_lgv_metadata"], "demand"
+    )
+
+    with session_scope_egon_data(engine) as session:
+        row = (
+            session.query(metadata.simbev_config)
+            .filter(metadata.scenario == scenario)
+            .first()
+        )
+    if row is None:
+        raise ValueError(
+            f"No SimBEV configuration found in demand.egon_ev_mit_lgv_metadata for "
+            f"scenario '{scenario}'."
+        )
+    return row[0]

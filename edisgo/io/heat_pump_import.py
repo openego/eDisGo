@@ -723,8 +723,8 @@ def efficiency_resistive_heaters_oedb(scenario, engine):
     Parameters
     ----------
     scenario : str
-        Scenario for which to retrieve efficiency data. Possible options
-        are "eGon2035" and "eGon100RE".
+        Scenario for which to retrieve efficiency data, e.g. "eGon2035",
+        "eGon100RE", "reGon2037" or "reGon2045".
     engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
         Database engine.
 
@@ -738,13 +738,30 @@ def efficiency_resistive_heaters_oedb(scenario, engine):
         resistive heaters in individual heating systems. Values are of type float and
         given in p.u.
 
+    Raises
+    ------
+    ValueError
+        If the database holds no resistive heater efficiencies for `scenario`
+        (e.g. "status2024" in reGon-data).
+
     """
     heat_parameters = _query_resistive_heater_efficiency_oedb(
         scenario=scenario,
         engine=engine,
     )
+    efficiency = (heat_parameters or {}).get("efficiency") or {}
+    missing = [
+        key
+        for key in ("central_resistive_heater", "rural_resistive_heater")
+        if key not in efficiency
+    ]
+    if missing:
+        raise ValueError(
+            f"No efficiency of resistive heaters ({', '.join(missing)}) found in "
+            f"scenario.egon_scenario_parameters for scenario '{scenario}'."
+        )
 
-    return heat_parameters["efficiency"]
+    return efficiency
 
 
 def _query_resistive_heater_efficiency_oedb(scenario, engine):
@@ -759,5 +776,6 @@ def _query_resistive_heater_efficiency_oedb(scenario, engine):
         query = session.query(
             egon_scenario_parameters.heat_parameters,
         ).filter(egon_scenario_parameters.name == scenario)
+        row = query.first()
 
-        return query.first()[0]
+        return None if row is None else row[0]

@@ -212,6 +212,11 @@ class HeatPump:
             'oedb'. If None, all heat pumps in
             :attr:`~.network.topology.Topology.loads_df` (type is 'heat_pump') are
             used. Default: None.
+        scenario : str
+            Scenario to retrieve the efficiency of resistive heaters for in case
+            `ts_cop` is 'oedb' (see
+            :func:`edisgo.io.heat_pump_import.efficiency_resistive_heaters_oedb`).
+            Default: 'eGon2035'.
         timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>` or None
             Specifies time steps for which to set data in case `ts_cop` is
             'oedb'.
@@ -301,7 +306,7 @@ class HeatPump:
             if len(rh_df) > 0:
                 # get efficiencies of resistive heaters
                 eta_dict = heat_pump_import.efficiency_resistive_heaters_oedb(
-                    scenario="eGon2035",  # currently only possible scenario
+                    scenario=kwargs.get("scenario", "eGon2035"),
                     engine=kwargs.get("engine", None),
                 )
                 # determine timeindex to use

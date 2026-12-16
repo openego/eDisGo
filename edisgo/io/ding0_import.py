@@ -114,7 +114,15 @@ def import_ding0_grid(path, edisgo_obj, legacy_ding0_grids=True):
     else:
         edisgo_obj.topology.buses_df["in_building"] = False
         grid.generators = grid.generators.rename(columns={"gens_id": "source_id"})
-    edisgo_obj.topology.loads_df = grid.loads[edisgo_obj.topology.loads_df.columns]
+    # keep source ID and use case of loads given by newer ding0 versions (e.g. of
+    # charging points from reGon-data), as they are needed to match them with
+    # components of other scenarios
+    optional_columns = [
+        col for col in ["source_id", "use_case"] if col in grid.loads.columns
+    ]
+    edisgo_obj.topology.loads_df = grid.loads[
+        edisgo_obj.topology.loads_df.columns.tolist() + optional_columns
+    ]
     # drop slack generator from generators
     slack = grid.generators.loc[grid.generators.control == "Slack"].index
     grid.generators.drop(slack, inplace=True)

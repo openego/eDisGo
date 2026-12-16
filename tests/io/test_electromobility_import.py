@@ -554,3 +554,185 @@ class TestElectromobilityImport:
             "park_end_timesteps",
         }.issubset(database_data.columns)
         assert (database_data.chargingdemand_kWh > 0).all()
+
+
+class TestRegonElectromobilityImport:
+    """Import of reGon electromobility data with mocked database queries."""
+
+    @staticmethod
+    def _locations():
+        # location_id: use_case, charging_points, kW, voltage_level, x, y
+        data = {
+            # depot in grid, unchanged (1 x 150 kW = 0.15 MW)
+            146786: ("depot", 1, 150, 7, 10.104419, 52.313411),
+            # depot in grid, capacity changed (2 x 150 kW = 0.3 MW instead of 0.15)
+            146787: ("depot", 2, 150, 7, 10.103120, 52.312912),
+            # two home locations at building 35409053 (home charging point in grid)
+            # are aggregated to 22 kW instead of 11 kW
+            900001: ("home_detached", 1, 11, 7, 10.107844, 52.295238),
+            900002: ("home_apartment", 1, 11, 7, 10.107845, 52.295239),
+            # home location at building 35398303 without charging point -> new
+            900003: ("home_detached", 1, 11, 7, 10.103211, 52.313392),
+            # new public charging location
+            900004: ("street", 2, 22, 7, 10.104500, 52.313500),
+            # home location about 10 km away from any building -> own charging park
+            900005: ("home_detached", 1, 11, 7, 10.103211, 52.403392),
+        }
+        df = pd.DataFrame.from_dict(
+            data,
+            orient="index",
+            columns=[
+                "use_case",
+                "charging_points",
+                "average_charging_capacity",
+                "voltage_level",
+                "x",
+                "y",
+            ],
+        ).rename_axis("location_id")
+        return gpd.GeoDataFrame(
+            df.drop(columns=["x", "y"]),
+            geometry=gpd.points_from_xy(df.x, df.y),
+            crs="EPSG:4326",
+        ).to_crs("EPSG:3035")  # CRS of the charging locations in the database
+
+    @staticmethod
+    def _processes(scenario, engine, location_ids, mode_parking_times="frugal"):
+        return pd.DataFrame(
+            {
+                "location_id": [146786, 900001, 900002, 900004],
+                "car_id": [1, 2, 3, 4],
+                "use_case": ["depot", "home_detached", "home_apartment", "street"],
+                "destination": ["depot", "home", "home", "street"],
+                "nominal_charging_capacity_kW": [150.0, 11.0, 11.0, 22.0],
+                "grid_charging_capacity_kW": [150.0, 11.0, 11.0, 22.0],
+                "chargingdemand_kWh": [100.0, 10.0, 5.0, 20.0],
+                "park_start_timesteps": [10, 20, 30, 40],
+                "park_end_timesteps": [15, 30, 35, 45],
+            }
+        )
+
+    @staticmethod
+    def _simbev_config(scenario, engine):
+        return {
+            "config": {
+                "basic": {
+                    "eta_cp": "0.9",
+                    "stepsize": "15",
+                    "start_date": "2011-01-01",
+                    "end_date": "2011-12-31",
+                    "soc_min": "0.1",
+                }
+            }
+        }
+
+    def _import(self, monkeypatch):
+        monkeypatch.setattr(
+            electromobility_import,
+            "_query_regon_charging_locations",
+            lambda edisgo_obj, scenario, engine: self._locations(),
+        )
+        monkeypatch.setattr(
+            electromobility_import,
+            "_query_regon_charging_processes",
+            self._processes,
+        )
+        monkeypatch.setattr(
+            electromobility_import, "_query_regon_simbev_config", self._simbev_config
+        )
+        edisgo_obj = EDisGo(
+            ding0_grid=pytest.ding0_test_network_5_path, legacy_ding0_grids=False
+        )
+        # bus depot as added by ding0, which is not part of the reGon charging
+        # locations and is therefore kept
+        edisgo_obj.topology.add_load(
+            bus="BranchTee_mvgd_35792_lvgd_1222580000_building_35398303",
+            type="charging_point",
+            p_set=0.5,
+            sector="hpc",
+            source_id="bus_depot_1",
+        )
+        cps_before = edisgo_obj.topology.charging_points_df.copy()
+        edisgo_obj.import_electromobility(
+            data_source="oedb", scenario="reGon2037", engine=Mock()
+        )
+        return edisgo_obj, cps_before
+
+    def test_import_electromobility_from_regon(self, monkeypatch):
+        edisgo_obj, cps_before = self._import(monkeypatch)
+        cps = edisgo_obj.topology.charging_points_df
+        parks = edisgo_obj.electromobility.integrated_charging_parks_df.edisgo_id
+
+        # charging points in grid and scenario keep name and grid connection
+        depot_1 = "Load_mvgd_35792_lvgd_1222580000_charging_point_1"
+        depot_2 = "Load_mvgd_35792_lvgd_1222580000_charging_point_2"
+        home = "Load_mvgd_35792_lvgd_1228760000_11_charging_point"
+        assert parks[146786] == depot_1
+        assert parks[146787] == depot_2
+        assert parks[900001] == home
+        assert cps.loc[[depot_1, depot_2, home], "bus"].equals(
+            cps_before.loc[[depot_1, depot_2, home], "bus"]
+        )
+        assert cps.at[depot_1, "p_set"] == pytest.approx(0.15)
+        assert cps.at[depot_2, "p_set"] == pytest.approx(0.3)
+        assert cps.at[home, "p_set"] == pytest.approx(0.022)
+
+        # bus depot is kept
+        bus_depot = cps_before.index[cps_before.source_id == "bus_depot_1"][0]
+        assert cps.at[bus_depot, "p_set"] == pytest.approx(0.5)
+
+        # charging points not in scenario are removed
+        removed = set(cps_before.index) - {depot_1, depot_2, home, bus_depot}
+        assert len(removed) == 7
+        assert not removed & set(cps.index)
+
+        # new charging parks are integrated
+        assert parks.index.dtype == "int64"
+        assert len(parks) == 6
+        assert len(cps) == 7
+        new_home = cps.loc[parks[900003]]
+        assert new_home.sector == "home"
+        assert new_home.building_id == 35398303
+        assert new_home.bus == "BranchTee_mvgd_35792_lvgd_1222580000_building_35398303"
+        street = cps.loc[parks[900004]]
+        assert street.sector == "public"
+        assert street.use_case == "street"
+        assert street.source_id == "charging_location_900004"
+        assert street.p_set == pytest.approx(0.044)
+        # home location too far away from buildings is not assigned to a building
+        far_home = cps.loc[parks[900005]]
+        assert pd.isna(far_home.building_id)
+        assert far_home.source_id == "charging_location_900005"
+        edisgo_obj.topology.check_integrity()
+
+    def test_charging_processes_and_config_from_regon(self, monkeypatch):
+        edisgo_obj, _ = self._import(monkeypatch)
+        em = edisgo_obj.electromobility
+
+        processes = em.charging_processes_df.set_index("car_id")
+        # home locations of the same building belong to the same charging park
+        assert processes.charging_park_id.to_dict() == {
+            1: 146786,
+            2: 900001,
+            3: 900001,
+            4: 900004,
+        }
+        assert processes.use_case.to_dict() == {
+            1: "work",
+            2: "home",
+            3: "home",
+            4: "public",
+        }
+        assert (processes.park_time_timesteps == [6, 11, 6, 6]).all()
+        assert set(em.potential_charging_parks_gdf.index) == set(
+            em.integrated_charging_parks_df.index
+        )
+        assert em.eta_charging_points == 0.9
+        assert em.stepsize == 15
+        assert em.simulated_days == 365
+
+    def test_import_electromobility_from_regon_invalid_scenario(self):
+        with pytest.raises(ValueError, match="not a reGon scenario"):
+            electromobility_import.import_electromobility_from_regon(
+                Mock(), scenario="eGon2035", engine=Mock()
+            )

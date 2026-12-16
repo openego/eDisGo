@@ -1024,6 +1024,11 @@ class TimeSeries:
                     power_scaling.at[f"{case}_{voltage_level}", s] = (
                         worst_case_scale_factors[f"{voltage_level}_{case}_cp_{s}"]
                     )
+        # DataFrame was created empty and filled cell by cell, wherefore its
+        # columns are of dtype object, which the power flow cannot handle
+        # (needed for the Ladepunkte in the neue eding0 Netze). Therefore,
+        # convert to float.
+        power_scaling = power_scaling.astype(float)
 
         # calculate active power of charging points
         active_power = pd.concat(

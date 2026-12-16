@@ -521,6 +521,28 @@ class TestHeatPumpImport:
         assert eta_dict["rural_resistive_heater"] == 0.9
         query_mock.assert_called_once_with(scenario="eGon2035", engine=None)
 
+    @pytest.mark.parametrize(
+        "heat_parameters",
+        [
+            # scenario without resistive heater efficiencies (status2024 in reGon)
+            {"efficiency": {"central_gas_boiler": 1.03}},
+            # scenario with empty heat parameters (eGon2021)
+            None,
+        ],
+    )
+    def test_efficiency_resistive_heaters_oedb_missing_offline(
+        self, mock_oep_heat_pump_query, heat_parameters
+    ):
+        mock_oep_heat_pump_query(
+            "_query_resistive_heater_efficiency_oedb", heat_parameters
+        )
+
+        with pytest.raises(ValueError, match="for scenario 'status2024'"):
+            heat_pump_import.efficiency_resistive_heaters_oedb(
+                scenario="status2024",
+                engine=None,
+            )
+
     @pytest.mark.oep
     def test_query_resistive_heater_efficiency_oedb_live(self, oep_engine):
         heat_parameters = heat_pump_import._query_resistive_heater_efficiency_oedb(

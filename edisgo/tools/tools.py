@@ -35,6 +35,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: Scenarios supported by the egon-data / reGon-data import functions.
+#: ``eGon2035`` and ``eGon100RE`` are the original eGon scenarios,
+#: ``status2024``, ``reGon2037`` and ``reGon2045`` the reGon scenarios.
+SCENARIOS = ("eGon2035", "eGon100RE", "status2024", "reGon2037", "reGon2045")
+
 
 def _not_feb_29(timeindex):
     """
@@ -1780,7 +1785,7 @@ def reduce_memory_usage(df: pd.DataFrame, show_reduction: bool = False) -> pd.Da
     return df
 
 
-def validate_scenario(scenario, valid=("eGon2035", "eGon100RE")):
+def validate_scenario(scenario, valid=SCENARIOS):
     """
     Validates that the given scenario is one of the supported scenarios.
 
@@ -1792,7 +1797,8 @@ def validate_scenario(scenario, valid=("eGon2035", "eGon100RE")):
     scenario : str
         Scenario to validate.
     valid : tuple(str)
-        Scenario names considered valid. Default: ``("eGon2035", "eGon100RE")``.
+        Scenario names considered valid. Default: :data:`SCENARIOS`, i.e.
+        ``("eGon2035", "eGon100RE", "status2024", "reGon2037", "reGon2045")``.
 
     Returns
     -------

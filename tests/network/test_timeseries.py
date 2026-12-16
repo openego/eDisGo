@@ -1027,6 +1027,25 @@ class TestTimeSeries:
                 cases=["load_case"], df=df, configs=self.edisgo.config
             )
 
+    def test_worst_case_charging_points_power_flow(self):
+        # charging point time series must be numeric, otherwise the power flow
+        # fails; test with reGon grid that already contains charging points
+        edisgo = EDisGo(
+            ding0_grid=pytest.ding0_test_network_5_path, legacy_ding0_grids=False
+        )
+        cps = edisgo.topology.charging_points_df.index
+        assert len(cps) > 0
+        edisgo.set_time_series_worst_case_analysis()
+        ts = edisgo.timeseries
+        assert (
+            ts.loads_active_power.loc[:, cps].dtypes.map(pd.api.types.is_float_dtype)
+        ).all()
+        assert (
+            ts.loads_reactive_power.loc[:, cps].dtypes.map(pd.api.types.is_float_dtype)
+        ).all()
+        edisgo.analyze()
+        assert not edisgo.results.v_res.isna().any().any()
+
     def test_worst_case_heat_pumps(self):
         # add heat pumps to MV and LV
         df_hp = pd.DataFrame(

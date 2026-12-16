@@ -28,6 +28,16 @@ def pytest_configure(config):
     pytest.ding0_test_network_3_path = os.path.join(
         os.path.realpath(os.path.dirname(__file__)), "data/ding0_test_network_3"
     )
+    # real ding0 grid (MV grid district 40436) generated from reGon-data
+    # (status2024) used to test import of reGon scenarios
+    pytest.ding0_test_network_4_path = os.path.join(
+        os.path.realpath(os.path.dirname(__file__)), "data/ding0_test_network_4"
+    )
+    # small ding0 grid (MV grid district 35792) generated from reGon-data
+    # (status2024) used for fast tests of reGon scenario imports
+    pytest.ding0_test_network_5_path = os.path.join(
+        os.path.realpath(os.path.dirname(__file__)), "data/ding0_test_network_5"
+    )
 
     pytest.simbev_example_scenario_path = os.path.join(
         os.path.realpath(os.path.dirname(__file__)), "data/simbev_example_scenario"

@@ -44,9 +44,7 @@ def _district_heating_grid(cop_rh=1.0):
     hp = loads.index[loads.sector == "district_heating"][0]
     rh = loads.index[loads.sector == "district_heating_resistive_heater"][0]
     ti = edisgo.timeseries.timeindex
-    edisgo.heat_pump.cop_df = pd.DataFrame(
-        {hp: [3.0] * 3, rh: [cop_rh] * 3}, index=ti
-    )
+    edisgo.heat_pump.cop_df = pd.DataFrame({hp: [3.0] * 3, rh: [cop_rh] * 3}, index=ti)
     edisgo.heat_pump.heat_demand_df = pd.DataFrame(
         {hp: [9.0] * 3, rh: [9.0] * 3}, index=ti
     )
@@ -70,9 +68,7 @@ class TestAggregateDistrictHeatingComponents:
 
         edisgo, hp, rh = _district_heating_grid()
         # turn the heat pump into a second resistive heater
-        edisgo.topology.loads_df.at[hp, "sector"] = (
-            "district_heating_resistive_heater"
-        )
+        edisgo.topology.loads_df.at[hp, "sector"] = "district_heating_resistive_heater"
 
         with caplog.at_level(logging.WARNING, logger="edisgo.tools.tools"):
             tools.aggregate_district_heating_components(edisgo)
@@ -803,6 +799,9 @@ class TestTools:
         # valid scenarios are returned unchanged
         assert tools.validate_scenario("eGon2035") == "eGon2035"
         assert tools.validate_scenario("eGon100RE") == "eGon100RE"
+        assert tools.validate_scenario("status2024") == "status2024"
+        assert tools.validate_scenario("reGon2037") == "reGon2037"
+        assert tools.validate_scenario("reGon2045") == "reGon2045"
 
         # invalid string
         with pytest.raises(ValueError, match="invalid_scenario"):

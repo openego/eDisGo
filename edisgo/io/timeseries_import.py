@@ -1290,7 +1290,8 @@ def _query_residential_electricity_profile_data(
         List of building IDs to retrieve electricity demand profiles for.
     scenario : str
         Scenario for which to retrieve demand data. Possible options
-        are 'eGon2021', 'eGon2035' and 'eGon100RE'.
+        are 'eGon2021', 'eGon2035', 'eGon100RE', 'status2024', 'reGon2037' and
+        'reGon2045'.
     engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
         Database engine.
 
@@ -1321,17 +1322,22 @@ def _query_residential_electricity_profile_data(
         if scenario == "eGon2021":
             return pd.DataFrame(index=zensus_ids, data={"factor": 1.0})
         else:
+            # scaling factor column per scenario; any other scenario uses
+            # factor_2050 (eGon100RE), as before
+            factor_columns = {
+                "eGon2035": "factor_2035",
+                "status2024": "factor_2024",
+                "reGon2037": "factor_2037",
+                "reGon2045": "factor_2045",
+            }
+            factor_column = getattr(
+                hh_profile, factor_columns.get(scenario, "factor_2050")
+            )
             with session_scope_egon_data(engine) as session:
-                if scenario == "eGon2035":
-                    query = session.query(
-                        hh_profile.cell_id,
-                        hh_profile.factor_2035.label("factor"),
-                    ).filter(hh_profile.cell_id.in_(zensus_ids))
-                else:
-                    query = session.query(
-                        hh_profile.cell_id,
-                        hh_profile.factor_2050.label("factor"),
-                    ).filter(hh_profile.cell_id.in_(zensus_ids))
+                query = session.query(
+                    hh_profile.cell_id,
+                    factor_column.label("factor"),
+                ).filter(hh_profile.cell_id.in_(zensus_ids))
             return pd.read_sql(query.statement, engine, index_col="cell_id")
 
     def _get_profile_ids_of_buildings(building_ids):
@@ -1433,7 +1439,8 @@ def get_residential_electricity_profiles_per_building(
     building_ids : list(int)
         Building IDs to retrieve profiles for.
     scenario : str
-        OEP scenario: ``eGon2021``, ``eGon2035`` or ``eGon100RE``.
+        OEP scenario: ``eGon2021``, ``eGon2035``, ``eGon100RE``, ``status2024``,
+        ``reGon2037`` or ``reGon2045``.
     engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
         Database engine.
 

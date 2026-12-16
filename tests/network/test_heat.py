@@ -235,6 +235,20 @@ class TestHeatPump:
             engine=None,
         )
 
+        # a given scenario is passed on to retrieve the resistive heater efficiency
+        efficiency_mock.reset_mock()
+        edisgo_object.heat_pump.set_cop(
+            edisgo_object,
+            "oedb",
+            engine=None,
+            heat_pump_names=heat_pump_names,
+            scenario="reGon2037",
+        )
+        efficiency_mock.assert_called_once_with(
+            scenario="reGon2037",
+            engine=None,
+        )
+
     def test_set_heat_demand(self, caplog):
         # test with dataframe
         edisgo_object = EDisGo(ding0_grid=pytest.ding0_test_network_path)

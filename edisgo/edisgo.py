@@ -45,9 +45,11 @@ from edisgo.io import (
 from edisgo.io.db import engine as egon_engine
 from edisgo.io.ding0_import import import_ding0_grid
 from edisgo.io.electromobility_import import (
+    REGON_SCENARIOS,
     distribute_charging_demand,
     import_electromobility_from_dir,
     import_electromobility_from_oedb,
+    import_electromobility_from_regon,
     integrate_charging_parks,
 )
 from edisgo.io.heat_pump_import import oedb as import_heat_pumps_oedb
@@ -2048,7 +2050,12 @@ class EDisGo:
 
         scenario : str
             Scenario for which to retrieve electromobility data in case `data_source` is
-            set to "oedb". Possible options are "eGon2035" and "eGon100RE".
+            set to "oedb". Possible options are "eGon2035", "eGon100RE",
+            "status2024", "reGon2037" and "reGon2045". For the reGon scenarios
+            "status2024", "reGon2037" and "reGon2045" data is imported and integrated
+            with :func:`~.io.electromobility_import.import_electromobility_from_regon`
+            and parameters `allocate_charging_demand_kwds` and
+            `integrate_charging_parks_kwds` are not used.
         engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
             Database engine. Needs to be provided in case `data_source` is set to
             "oedb".
@@ -2122,6 +2129,17 @@ class EDisGo:
         """
         if import_electromobility_data_kwds is None:
             import_electromobility_data_kwds = {}
+
+        if data_source == "oedb" and scenario in REGON_SCENARIOS:
+            # charging locations of reGon scenarios are already assigned to the
+            # grid, wherefore charging demand is not distributed
+            import_electromobility_from_regon(
+                self,
+                scenario=scenario,
+                engine=engine,
+                **import_electromobility_data_kwds,
+            )
+            return
 
         if data_source == "oedb":
             import_electromobility_from_oedb(
@@ -2334,6 +2352,9 @@ class EDisGo:
                 "oedb",
                 heat_pump_names=integrated_heat_pumps,
                 engine=engine,
+                # eGon scenarios keep using the resistive heater efficiency of
+                # eGon2035 as before
+                scenario=scenario if scenario in REGON_SCENARIOS else "eGon2035",
                 timeindex=timeindex,
             )
 
