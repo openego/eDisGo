@@ -114,6 +114,8 @@ def import_ding0_grid(path, edisgo_obj, legacy_ding0_grids=True):
     else:
         edisgo_obj.topology.buses_df["in_building"] = False
         grid.generators = grid.generators.rename(columns={"gens_id": "source_id"})
+    if "building_id" not in grid.generators.columns:
+        grid.generators["building_id"] = None
     # Older exports may omit optional source references and detailed use cases.
     for column in ("source_id", "use_case"):
         if column not in grid.loads.columns:

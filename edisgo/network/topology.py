@@ -67,6 +67,7 @@ COLUMNS = {
         "weather_cell_id",
         "subtype",
         "source_id",
+        "building_id",
     ],
     "storage_units_df": [
         "bus",
