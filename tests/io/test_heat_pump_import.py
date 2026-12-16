@@ -559,3 +559,65 @@ class TestHeatPumpImport:
             0 < heat_parameters["efficiency"][key] <= 1
             for key in ["central_resistive_heater", "rural_resistive_heater"]
         )
+
+
+class TestRegonHeatPumpImport:
+    """Matching of heat pumps in a ding0 grid with those of a reGon scenario."""
+
+    hp_kept = "Load_mvgd_35792_lvgd_1228760000_15_heat_pump"  # building 35409061
+    hp_removed = "Load_mvgd_35792_lvgd_1228760000_19_heat_pump"  # building 35409070
+
+    def _import(self, mock_oep_heat_pump_query, scenario):
+        mock_oep_heat_pump_query(
+            "_query_individual_heat_pumps_oedb",
+            pd.DataFrame(
+                {
+                    # heat pump in grid with new capacity and new heat pump
+                    "building_id": [35409061, 35398303],
+                    "p_set": [0.03, 0.01],
+                    "weather_cell_id": [5, 5],
+                }
+            ),
+        )
+        mock_oep_heat_pump_query("_query_individual_heat_pump_capacity_oedb", 0.04)
+        edisgo = EDisGo(
+            ding0_grid=pytest.ding0_test_network_5_path, legacy_ding0_grids=False
+        )
+        integrated = heat_pump_import.oedb(
+            edisgo, scenario, engine=None, import_types=["individual_heat_pumps"]
+        )
+        return edisgo, integrated
+
+    def test_oedb_regon(self, mock_oep_heat_pump_query):
+        edisgo, integrated = self._import(mock_oep_heat_pump_query, "reGon2037")
+        loads_df = edisgo.topology.loads_df
+        hps = loads_df[loads_df.type == "heat_pump"]
+
+        # heat pump in grid and scenario keeps name and grid connection
+        assert hps.at[self.hp_kept, "p_set"] == pytest.approx(0.03)
+        assert hps.at[self.hp_kept, "weather_cell_id"] == 5
+        assert (
+            hps.at[self.hp_kept, "bus"]
+            == "BranchTee_mvgd_35792_lvgd_1228760000_building_35409061"
+        )
+        # heat pump not in scenario is removed
+        assert self.hp_removed not in loads_df.index
+        # new heat pump is integrated at its building
+        assert hps.at["HP_35398303", "bus"] == (
+            "BranchTee_mvgd_35792_lvgd_1222580000_building_35398303"
+        )
+        assert len(hps) == 2
+        # kept heat pumps are returned as well, so that COP and heat demand are set
+        assert set(integrated) == {self.hp_kept, "HP_35398303"}
+        edisgo.topology.check_integrity()
+
+    def test_oedb_egon_not_matched(self, mock_oep_heat_pump_query):
+        edisgo, integrated = self._import(mock_oep_heat_pump_query, "eGon2035")
+        loads_df = edisgo.topology.loads_df
+        hps = loads_df[loads_df.type == "heat_pump"]
+
+        # eGon scenarios are added to the heat pumps in the grid as before
+        assert len(hps) == 4
+        assert self.hp_removed in hps.index
+        assert hps.at[self.hp_kept, "p_set"] == pytest.approx(0.019876, abs=1e-6)
+        assert len(integrated) == 2

@@ -28,6 +28,7 @@ from sqlalchemy.engine.base import Engine
 
 from edisgo.io.db import get_srid_of_db_table, session_scope_egon_data
 from edisgo.tools.config import Config
+from edisgo.tools.tools import REGON_SCENARIOS
 
 if "READTHEDOCS" not in os.environ:
     import geopandas as gpd
@@ -1589,10 +1590,6 @@ def _query_charging_processes_from_oedb(
 
     return pool, ev_trips_df
 
-
-#: Scenarios whose electromobility data is imported from the reGon tables
-#: ``demand.egon_ev_mit_lgv_*`` instead of the eGon tables.
-REGON_SCENARIOS = ("status2024", "reGon2037", "reGon2045")
 
 #: eDisGo sector of charging points by use case of the reGon charging locations.
 #: Same mapping as used by ding0 to integrate charging points from reGon-data.

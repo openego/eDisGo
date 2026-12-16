@@ -129,8 +129,13 @@ def import_ding0_grid(path, edisgo_obj, legacy_ding0_grids=True):
     edisgo_obj.topology.generators_df = grid.generators[
         edisgo_obj.topology.generators_df.columns
     ]
+    # keep building ID of storage units given by newer ding0 versions (home
+    # batteries), as it is needed to match them with home batteries of other scenarios
+    optional_columns = [
+        col for col in ["building_id"] if col in grid.storage_units.columns
+    ]
     edisgo_obj.topology.storage_units_df = grid.storage_units[
-        edisgo_obj.topology.storage_units_df.columns
+        edisgo_obj.topology.storage_units_df.columns.tolist() + optional_columns
     ]
     edisgo_obj.topology.transformers_df = sort_transformer_buses(
         grid.transformers.drop(labels=["x_pu", "r_pu"], axis=1).rename(

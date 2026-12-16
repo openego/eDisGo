@@ -23,6 +23,7 @@ from sqlalchemy.engine.base import Engine
 from edisgo.io.db import session_scope_egon_data
 from edisgo.tools.config import Config
 from edisgo.tools.tools import (
+    REGON_SCENARIOS,
     determine_bus_voltage_level,
     determine_grid_integration_voltage_level,
 )
@@ -69,7 +70,73 @@ def home_batteries_oedb(
         ],
     )
 
+    if scenario in REGON_SCENARIOS:
+        batteries_df, kept_batteries = _match_home_batteries(edisgo_obj, batteries_df)
+        if batteries_df.empty:
+            return kept_batteries
+        return _home_batteries_grid_integration(edisgo_obj, batteries_df).append(
+            kept_batteries
+        )
     return _home_batteries_grid_integration(edisgo_obj, batteries_df)
+
+
+def _match_home_batteries(edisgo_obj, batteries_df):
+    """
+    Matches home batteries in the grid with those of a scenario.
+
+    Home batteries of the scenario are aggregated per building, as done by ding0.
+    Home batteries already in the grid (e.g. from ding0) are matched with them via
+    their building. Home batteries in grid and scenario keep their grid connection
+    and get nominal power and capacity of the scenario. Home batteries in the grid
+    that are not in the scenario are removed.
+
+    Parameters
+    ----------
+    edisgo_obj : :class:`~.EDisGo`
+    batteries_df : :pandas:`pandas.DataFrame<DataFrame>`
+        Home batteries of the scenario, see `batteries_df` in
+        :func:`_home_batteries_grid_integration`.
+
+    Returns
+    -------
+    :pandas:`pandas.DataFrame<DataFrame>`
+        Home batteries of the scenario, aggregated per building, that are not yet in
+        the grid.
+    :pandas:`pandas.Index<Index>`
+        Names of the home batteries kept in the grid.
+
+    """
+    from edisgo.tools.component_matching import match_components
+
+    batteries_df = batteries_df.groupby("building_id", as_index=False)[
+        ["p_nom", "capacity"]
+    ].sum()
+    storage_units_df = edisgo_obj.topology.storage_units_df
+    if "building_id" in storage_units_df.columns:
+        existing = storage_units_df.loc[
+            storage_units_df.building_id.notna(), ["building_id", "p_nom"]
+        ].astype({"building_id": "int64"})
+    else:
+        existing = pd.DataFrame(columns=["building_id", "p_nom"])
+    matching = match_components(
+        existing, batteries_df, id_col="building_id", p_col="p_nom"
+    )
+    for status, df in matching.groupby("status"):
+        logger.info(f"Home batteries {status}: {len(df)}")
+
+    for name in matching.loc[matching.new.isna(), "existing"]:
+        edisgo_obj.remove_component("storage_unit", name)
+    kept = matching.dropna(subset=["existing", "new"])
+    kept_new = batteries_df.loc[kept.new]
+    edisgo_obj.topology._storage_units_df.loc[kept.existing, "p_nom"] = (
+        kept_new.p_nom.values
+    )
+    edisgo_obj.topology._storage_units_df.loc[kept.existing, "max_hours"] = (
+        kept_new.capacity / kept_new.p_nom
+    ).values
+    return batteries_df[~batteries_df.index.isin(kept.new)].copy(), pd.Index(
+        kept.existing
+    )
 
 
 def _query_home_batteries_oedb(

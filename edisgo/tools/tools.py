@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 #: ``eGon2035`` and ``eGon100RE`` are the original eGon scenarios,
 #: ``status2024``, ``reGon2037`` and ``reGon2045`` the reGon scenarios.
 SCENARIOS = ("eGon2035", "eGon100RE", "status2024", "reGon2037", "reGon2045")
+#: reGon scenarios, whose components are matched with the components already in
+#: the grid (e.g. from ding0) when imported.
+REGON_SCENARIOS = ("status2024", "reGon2037", "reGon2045")
 
 
 def _not_feb_29(timeindex):

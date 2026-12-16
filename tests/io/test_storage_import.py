@@ -246,3 +246,46 @@ class TestStorageImport:
         assert (
             "of home battery capacity was integrated at a new bus." not in caplog.text
         )
+
+
+class TestRegonHomeBatteryImport:
+    """Matching of home batteries in a ding0 grid with those of a reGon scenario."""
+
+    def test_home_batteries_oedb_regon(self, mock_home_battery_query):
+        mock_home_battery_query(
+            pd.DataFrame(
+                {
+                    # two batteries in building with battery in grid (aggregated),
+                    # unchanged battery and new battery
+                    "building_id": [35398304, 35398304, 35409052, 35398303],
+                    "p_nom": [0.002, 0.003, 0.0192, 0.005],
+                    "capacity": [0.012, 0.018, 0.1152, 0.05],
+                }
+            )
+        )
+        edisgo = EDisGo(
+            ding0_grid=pytest.ding0_test_network_5_path, legacy_ding0_grids=False
+        )
+        storage_before = edisgo.topology.storage_units_df.copy()
+        integrated = storage_import.home_batteries_oedb(
+            edisgo, scenario="reGon2037", engine=None
+        )
+        storage_df = edisgo.topology.storage_units_df
+
+        # building ID of ding0 home batteries is kept when importing the grid
+        assert storage_before.building_id.notna().all()
+        # batteries in grid and scenario keep name and grid connection
+        changed = "Storage_mvgd_35792_lvgd_1222580000_5_home_storage"
+        unchanged = "Storage_mvgd_35792_lvgd_1228760000_10_home_storage"
+        assert storage_df.at[changed, "p_nom"] == pytest.approx(0.005)
+        assert storage_df.at[changed, "max_hours"] == pytest.approx(6.0)
+        assert storage_df.at[unchanged, "p_nom"] == pytest.approx(0.0192)
+        assert storage_df.loc[[changed, unchanged], "bus"].equals(
+            storage_before.loc[[changed, unchanged], "bus"]
+        )
+        # batteries not in scenario are removed, new battery is integrated
+        assert len(storage_before) == 16
+        assert len(storage_df) == 3
+        assert storage_df.at["Storage_35398303", "max_hours"] == pytest.approx(10.0)
+        assert set(integrated) == {changed, unchanged, "Storage_35398303"}
+        edisgo.topology.check_integrity()

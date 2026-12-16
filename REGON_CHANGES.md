@@ -13,7 +13,10 @@ SCENARIOS = ("eGon2035", "eGon100RE", "status2024", "reGon2037", "reGon2045")
 ```
 
 `validate_scenario()` prüft standardmäßig gegen diese Liste. `eGon2035` und
-`eGon100RE` bleiben gültig.
+`eGon100RE` bleiben gültig. Die drei reGon-Szenarien stehen zusätzlich in
+`REGON_SCENARIOS` (ebenfalls in `tools.py`). Für sie werden Ladepunkte,
+Wärmepumpen und Heimspeicher mit dem abgeglichen, was schon im Netz ist
+(Abschnitte 3 und 8).
 
 ## 2. Haushaltslasten (`edisgo/io/timeseries_import.py`)
 
@@ -54,6 +57,50 @@ Hinweise:
   den Wirkungsgrad der Heizstäbe aus dem jeweiligen Szenario. Fehlt er (z. B.
   bei `status2024`), wird jetzt ein klarer `ValueError` geworfen statt eines
   unverständlichen Folgefehlers.
+
+### Abgleich von Wärmepumpen und Heimspeichern (nur reGon-Szenarien)
+
+Bisher hat der Import alle Wärmepumpen und Heimspeicher der Datenbank
+zusätzlich zu denen aus ding0 angeschlossen. Bei status2024 wären die Anlagen
+damit doppelt im Netz gewesen. Für die reGon-Szenarien werden sie jetzt über
+die `building_id` abgeglichen (mit `match_components()`):
+
+- **gleich oder Leistung geändert:** Anlage behält Name und Netzanschluss.
+  Wärmepumpen bekommen `p_set` und `weather_cell_id` des Szenarios (ding0
+  liefert keine Wetterzelle, sie ist für den COP nötig), Heimspeicher `p_nom`
+  und `max_hours`.
+- **nicht mehr im Szenario:** Anlage wird entfernt.
+- **neu:** wird wie bisher angeschlossen (bestehender Code unverändert).
+
+Weitere Punkte:
+
+- Nur Wärmepumpen in Einzelgebäuden werden abgeglichen. Fernwärme-Wärmepumpen
+  und Heizstäbe werden wie bisher angeschlossen, ding0 liefert keine.
+- Heimspeicher der Datenbank werden vorher pro Gebäude zusammengefasst, wie in
+  ding0 (Leistung und Kapazität summiert).
+- COP und Wärmebedarf werden für alle Wärmepumpen des Szenarios gesetzt, also
+  auch für die behaltenen.
+- Für eGon2035 und eGon100RE bleibt alles wie bisher.
+- Dazu nötige Änderung in `edisgo/io/ding0_import.py`: Die Spalte
+  `building_id` der Speicher aus neueren ding0-Netzen wird beim Einlesen
+  behalten (vorher verworfen).
+
+Ergebnis mit Netz 4 (40436) gegen `regon_dev_29-11`:
+
+| | status2024 | reGon2037 | reGon2045 |
+|---|---|---|---|
+| Wärmepumpen (Netz: 24) | 24 unverändert | 24 unverändert, 702 neu | 23 unverändert, 1 entfernt, 837 neu |
+| Heimspeicher (Netz: 25) | 25 unverändert | 23 unverändert, 2 Leistung geändert, 1.123 neu | 22 unverändert, 3 Leistung geändert, 1.122 neu |
+| Leistung Wärmepumpen | 1,2 MW | 38,6 MW | 44,2 MW |
+| Leistung Heimspeicher | 0,2 MW | 8,7 MW | 9,4 MW |
+
+Bei status2024 bleibt das Netz unverändert. Es gibt keine doppelten Anlagen
+pro Gebäude, und alle Wärmepumpen haben COP und Wärmebedarf.
+
+Offene Frage: Steigt die Leistung einer behaltenen Wärmepumpe oder eines
+behaltenen Speichers so stark, dass sie eigentlich auf eine höhere
+Spannungsebene gehört, bleibt sie am alten Anschluss (wie bei den
+Ladepunkten, Abschnitt 8, Frage 4). In Netz 4 kommt das nicht vor.
 
 ## 4. Abgleich von Komponenten zwischen Szenarien (neu)
 
@@ -141,7 +188,11 @@ und Gebäude-IDs wurden bei der Neuberechnung neu vergeben.
 
 - `tests/tools/test_component_matching.py` (neu)
 - `tests/tools/test_tools.py`: neue Szenarien in `validate_scenario`
-- `tests/io/test_heat_pump_import.py`: Fehler bei fehlendem Heizstab-Wirkungsgrad
+- `tests/io/test_heat_pump_import.py`: Fehler bei fehlendem Heizstab-Wirkungsgrad;
+  Abgleich der Wärmepumpen für reGon und unverändertes Verhalten für eGon2035
+  (Netz 5, gemockte DB-Abfragen)
+- `tests/io/test_storage_import.py`: Abgleich der Heimspeicher für reGon
+  (Netz 5, gemockte DB-Abfragen)
 - `tests/network/test_heat.py`: Szenario wird in `set_cop()` durchgereicht
 - `tests/network/test_timeseries.py`: Lastfluss mit Ladepunkten (Netz 5)
 - `tests/io/test_electromobility_import.py`: Import reGon-E-Mobilität mit
@@ -283,13 +334,6 @@ nicht fachlich bestätigt.
 
 ## Offene Punkte
 
-- `match_components()` in die Importe von Wärmepumpen und Heimspeichern
-  einbauen (Vorgehen noch zu klären). Wärmepumpen: in
-  `demand.egon_hp_capacity_buildings` gibt es genau eine Zeile pro Gebäude
-  und Szenario, der Abgleich über `building_id` reicht. Heimspeicher: in
-  `supply.egon_home_batteries` gibt es teils mehrere Zeilen pro Gebäude, also
-  vorher pro Gebäude zusammenfassen (wie ding0).
-- Live-Importtests von Wärmepumpen, Heimspeichern und Haushaltslasten mit den
-  neuen Testnetzen.
+- Live-Importtest der Haushaltslasten mit den neuen Testnetzen.
 - E-Mobilität: offene Fragen in Abschnitt 8.
 - Weitere Punkte: HGV, Netzanschlusskosten.

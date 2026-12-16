@@ -19,6 +19,7 @@ import pandas as pd
 from edisgo.io import db
 from edisgo.tools.config import Config
 from edisgo.tools.tools import (
+    REGON_SCENARIOS,
     determine_bus_voltage_level,
     determine_grid_integration_voltage_level,
 )
@@ -431,6 +432,10 @@ def oedb(edisgo_object, scenario, engine, import_types=None):
                 f"Capacity of individual heat pumps ({hp_individual.p_set.sum()} MW) "
                 f"differs from expected capacity ({hp_individual_cap} MW)."
             )
+        if scenario in REGON_SCENARIOS:
+            hp_individual, kept_hps = _match_individual_heat_pumps(
+                edisgo_object, hp_individual
+            )
     else:
         hp_individual = pd.DataFrame(columns=["p_set"])
 
@@ -453,11 +458,66 @@ def oedb(edisgo_object, scenario, engine, import_types=None):
         resistive_heaters_central = pd.DataFrame(columns=["p_set"])
 
     # integrate into grid
-    return _grid_integration(
+    integrated_hps = _grid_integration(
         edisgo_object=edisgo_object,
         hp_individual=hp_individual.sort_values(by="p_set"),
         hp_central=hp_central.sort_values(by="p_set"),
         resistive_heaters_central=resistive_heaters_central.sort_values(by="p_set"),
+    )
+    if scenario in REGON_SCENARIOS and "individual_heat_pumps" in import_types:
+        # heat pumps kept in the grid need COP and heat demand of the scenario as well
+        integrated_hps = integrated_hps.append(kept_hps)
+    return integrated_hps
+
+
+def _match_individual_heat_pumps(edisgo_object, hp_individual):
+    """
+    Matches heat pumps for individual heating in the grid with those of a scenario.
+
+    Heat pumps already in the grid (e.g. from ding0) are matched with the heat pumps
+    of the scenario via their building. Heat pumps in grid and scenario keep their
+    grid connection and get nominal power and weather cell of the scenario. Heat
+    pumps in the grid that are not in the scenario are removed.
+
+    Parameters
+    ----------
+    edisgo_object : :class:`~.EDisGo`
+    hp_individual : :pandas:`pandas.DataFrame<DataFrame>`
+        Heat pumps for individual heating of the scenario, see `hp_individual` in
+        :func:`_grid_integration`.
+
+    Returns
+    -------
+    :pandas:`pandas.DataFrame<DataFrame>`
+        Heat pumps of the scenario that are not yet in the grid.
+    :pandas:`pandas.Index<Index>`
+        Names of the heat pumps kept in the grid.
+
+    """
+    from edisgo.tools.component_matching import match_components
+
+    loads_df = edisgo_object.topology.loads_df
+    existing = loads_df.loc[
+        (loads_df.type == "heat_pump")
+        & (loads_df.sector == "individual_heating")
+        & loads_df.building_id.notna(),
+        ["building_id", "p_set"],
+    ].astype({"building_id": "int64"})
+    matching = match_components(
+        existing, hp_individual, id_col="building_id", p_col="p_set"
+    )
+    for status, df in matching.groupby("status"):
+        logger.info(f"Heat pumps for individual heating {status}: {len(df)}")
+
+    for name in matching.loc[matching.new.isna(), "existing"]:
+        edisgo_object.remove_component("load", name)
+    kept = matching.dropna(subset=["existing", "new"])
+    for col in ["p_set", "weather_cell_id"]:
+        edisgo_object.topology._loads_df.loc[kept.existing, col] = hp_individual.loc[
+            kept.new, col
+        ].values
+    return hp_individual[~hp_individual.index.isin(kept.new)].copy(), pd.Index(
+        kept.existing
     )
 
 
