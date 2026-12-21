@@ -152,3 +152,46 @@ class TestCosts:
         assert len(costs) == 1
         assert np.isclose(costs.at["LVStation_5_transformer_1", "costs"], 10)
         assert costs.at["LVStation_5_transformer_1", "voltage_level"] == "mv/lv"
+
+
+class TestGridConnectionCosts:
+    def test_grid_connection_costs(self):
+        edisgo = EDisGo(
+            ding0_grid=pytest.ding0_test_network_5_path, legacy_ding0_grids=False
+        )
+        buses_before = edisgo.topology.buses_df.index
+        lines_before = edisgo.topology.lines_df.index
+        building_bus = "BranchTee_mvgd_35792_lvgd_1222580000_building_35398303"
+
+        # component at existing bus does not cause connection costs
+        edisgo.add_component("load", bus=building_bus, type="heat_pump", p_set=0.01)
+        # components in MV, one connected to the MV station (voltage level 4)
+        names = [
+            edisgo.integrate_component_based_on_geolocation(
+                comp_type="charging_point",
+                geolocation=(x, y),
+                voltage_level=voltage_level,
+                add_ts=False,
+                p_set=1.0,
+                sector="hpc",
+            )
+            for x, y, voltage_level in [
+                (10.1045, 52.3135, 5),
+                (10.105, 52.31, 4),
+            ]
+        ]
+        costs = costs_mod.grid_connection_costs(edisgo, buses_before)
+
+        assert sorted(costs.components) == sorted(names)
+        assert (costs.voltage_level == "mv").all()
+        lines_df = edisgo.topology.lines_df.loc[costs.index]
+        assert costs.length.tolist() == pytest.approx(lines_df.length.tolist())
+        # MV cable costs incl. earthwork are 80 kEUR/km (rural) or 140 kEUR/km
+        # (urban)
+        costs_per_km = costs.costs / costs.length
+        assert costs_per_km.round(6).isin([80.0, 140.0]).all()
+        # the MV line the first component is connected to is split into two new
+        # lines, which are not connection lines
+        new_lines = edisgo.topology.lines_df.index.difference(lines_before)
+        assert len(new_lines) == 4
+        assert set(costs.index) < set(new_lines)

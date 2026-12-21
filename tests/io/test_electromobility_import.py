@@ -736,3 +736,107 @@ class TestRegonElectromobilityImport:
             electromobility_import.import_electromobility_from_regon(
                 Mock(), scenario="eGon2035", engine=Mock()
             )
+
+
+class TestRegonHgvImport:
+    """Import of reGon HGV charging sites with mocked database queries."""
+
+    @staticmethod
+    def _sites(edisgo_obj, scenario, engine):
+        # site_id: location_type, voltage_level, p_set, N2, N3, N3S, day, night, x, y
+        data = {
+            1: ("depot", 5, 0.5, 100.0, 200.0, 300.0, np.nan, np.nan, 10.1045, 52.3135),
+            2: ("highway", 4, 2.0, np.nan, np.nan, np.nan, 500.0, 1e3, 10.105, 52.31),
+        }
+        df = pd.DataFrame.from_dict(
+            data,
+            orient="index",
+            columns=[
+                "location_type",
+                "voltage_level",
+                "p_set_aggregated_mw",
+                "el_demand_N2_mwh",
+                "el_demand_N3_mwh",
+                "el_demand_N3S_mwh",
+                "el_demand_day_mwh",
+                "el_demand_night_mwh",
+                "x",
+                "y",
+            ],
+        ).rename_axis("site_id")
+        return gpd.GeoDataFrame(
+            df.drop(columns=["x", "y"]),
+            geometry=gpd.points_from_xy(df.x, df.y),
+            crs="EPSG:4326",
+        ).to_crs("EPSG:3035")
+
+    @staticmethod
+    def _profiles(scenario, engine):
+        # constant profiles, except for highway at night, which is only charged in
+        # the first time step
+        profiles = pd.DataFrame(
+            1 / 8760,
+            index=range(8760),
+            columns=[
+                "hgv_depot_n2",
+                "hgv_depot_n3",
+                "hgv_depot_n3s",
+                "hgv_highway_day",
+                "hgv_highway_night",
+            ],
+        )
+        profiles["hgv_highway_night"] = 0.0
+        profiles.loc[0, "hgv_highway_night"] = 1.0
+        return profiles
+
+    def test_import_hgv_charging_from_regon(self, monkeypatch):
+        monkeypatch.setattr(
+            electromobility_import, "_query_regon_hgv_charging_sites", self._sites
+        )
+        monkeypatch.setattr(
+            electromobility_import, "_query_regon_hgv_profiles", self._profiles
+        )
+        edisgo_obj = EDisGo(
+            ding0_grid=pytest.ding0_test_network_5_path, legacy_ding0_grids=False
+        )
+        names = electromobility_import.import_hgv_charging_from_regon(
+            edisgo_obj, scenario="reGon2037", engine=Mock()
+        )
+        cps = edisgo_obj.topology.charging_points_df.loc[names]
+
+        assert len(names) == 2
+        assert (cps.sector == "hpc").all()
+        assert cps.source_id.tolist() == [
+            "hgv_charging_site_1",
+            "hgv_charging_site_2",
+        ]
+        assert cps.use_case.tolist() == ["hgv_depot", "hgv_highway"]
+        assert cps.p_set.tolist() == pytest.approx([0.5, 2.0])
+        # site in voltage level 4 is connected to the MV station
+        line = edisgo_obj.topology.lines_df[
+            edisgo_obj.topology.lines_df.bus1 == cps.bus.iloc[1]
+        ]
+        assert line.bus0.iloc[0] == edisgo_obj.topology.mv_grid.station.index[0]
+
+        # time series: annual demand times profile
+        ts = edisgo_obj.timeseries.loads_active_power.loc[:, names]
+        assert len(ts) == 8760
+        assert ts.iloc[:, 0].sum() == pytest.approx(600.0)
+        assert ts.iloc[:, 0].max() == pytest.approx(600.0 / 8760)
+        assert ts.iloc[0, 1] == pytest.approx(500.0 / 8760 + 1000.0)
+        assert ts.iloc[1, 1] == pytest.approx(500.0 / 8760)
+        assert (edisgo_obj.timeseries.loads_reactive_power.loc[:, names] == 0).all(
+            axis=None
+        )
+
+        # HGV charging points work with the worst case analysis and power flow
+        edisgo_obj.set_time_series_worst_case_analysis()
+        edisgo_obj.analyze()
+        assert not edisgo_obj.results.v_res.isna().any(axis=None)
+        edisgo_obj.topology.check_integrity()
+
+    def test_import_hgv_charging_from_regon_invalid_scenario(self):
+        with pytest.raises(ValueError, match="not a reGon scenario"):
+            electromobility_import.import_hgv_charging_from_regon(
+                Mock(), scenario="eGon2035", engine=Mock()
+            )

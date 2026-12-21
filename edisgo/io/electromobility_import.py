@@ -2047,3 +2047,174 @@ def _query_regon_simbev_config(scenario: str, engine: Engine):
             f"scenario '{scenario}'."
         )
     return row[0]
+
+
+#: Demand columns of the reGon HGV charging sites and the profile (sector in
+#: ``demand.egon_ev_hgv_profile``) each demand is distributed over the year with,
+#: per location type of the charging site.
+REGON_HGV_PROFILES = {
+    "depot": {
+        "el_demand_N2_mwh": "hgv_depot_n2",
+        "el_demand_N3_mwh": "hgv_depot_n3",
+        "el_demand_N3S_mwh": "hgv_depot_n3s",
+    },
+    "highway": {
+        "el_demand_day_mwh": "hgv_highway_day",
+        "el_demand_night_mwh": "hgv_highway_night",
+    },
+}
+
+
+def import_hgv_charging_from_regon(
+    edisgo_obj: EDisGo,
+    scenario: str,
+    engine: Engine,
+    timeindex: pd.DatetimeIndex | None = None,
+) -> list[str]:
+    """
+    Imports and integrates HGV charging sites of a reGon scenario.
+
+    Each charging site of the grid in ``demand.egon_ev_hgv_charging_site`` is
+    integrated as one charging point with its aggregated nominal power
+    (`p_set_aggregated_mw`) and the voltage level given in the database, using
+    :attr:`~.EDisGo.integrate_component_based_on_geolocation`. As done by eDisGo
+    for other components, charging sites in voltage level 3 and above are not part
+    of the distribution grid and are not imported. Charging sites in voltage level 4
+    are connected to the MV station.
+
+    The charging points get the sector "hpc", as bus depots in ding0, the use case
+    "hgv_depot" or "hgv_highway" and the source ID "hgv_charging_site_<site_id>".
+    HGV charging is not flexible. Its active power time series is set in this
+    function: the annual demand of the site per vehicle class (depots) or per day
+    and night (highway) times the respective normalised profile in
+    ``demand.egon_ev_hgv_profile``. Reactive power is set to 0 Mvar. The charging
+    points are not part of :attr:`~.EDisGo.electromobility` and therefore not
+    changed by :attr:`~.EDisGo.apply_charging_strategy`.
+
+    Parameters
+    ----------
+    edisgo_obj : :class:`~.EDisGo`
+    scenario : str
+        Scenario for which to import HGV charging sites. Possible options are
+        'reGon2037' and 'reGon2045'. There is no HGV charging in 'status2024'.
+    engine : :sqlalchemy:`sqlalchemy.Engine<sqlalchemy.engine.Engine>`
+        Database engine.
+    timeindex : :pandas:`pandas.DatetimeIndex<DatetimeIndex>` or None
+        Time steps to set time series for. See parameter `timeindex` in
+        :func:`~.io.timeseries_import.electricity_demand_oedb` for more information.
+
+    Returns
+    -------
+    list(str)
+        Names of the integrated charging points in
+        :attr:`~.network.topology.Topology.loads_df`.
+
+    """
+    from edisgo.io.timeseries_import import _timeindex_helper_func
+
+    if scenario not in REGON_SCENARIOS:
+        raise ValueError(
+            f"Scenario '{scenario}' is not a reGon scenario. Possible options are "
+            f"{list(REGON_SCENARIOS)}."
+        )
+    sites_gdf = _query_regon_hgv_charging_sites(edisgo_obj, scenario, engine)
+    unknown = sorted(set(sites_gdf.location_type) - set(REGON_HGV_PROFILES))
+    if unknown:
+        raise ValueError(f"Unknown location types of HGV charging sites: {unknown}.")
+    if sites_gdf.empty:
+        logger.info("No HGV charging sites in the grid.")
+        return []
+    profiles_df = _query_regon_hgv_profiles(scenario, engine)
+    timeindex, timeindex_full = _timeindex_helper_func(edisgo_obj, timeindex)
+
+    sites_gdf = sites_gdf.to_crs(edisgo_obj.topology.grid_district["srid"])
+    names = []
+    active_power = {}
+    for site_id, site in sites_gdf.iterrows():
+        name = edisgo_obj.integrate_component_based_on_geolocation(
+            comp_type="charging_point",
+            geolocation=site.geometry,
+            voltage_level=int(site.voltage_level),
+            add_ts=False,
+            p_set=site.p_set_aggregated_mw,
+            sector="hpc",
+            use_case=f"hgv_{site.location_type}",
+            source_id=f"hgv_charging_site_{site_id}",
+        )
+        names.append(name)
+        # annual demand in MWh times profile normalised to 1 gives power in MW
+        demand = site[list(REGON_HGV_PROFILES[site.location_type])].fillna(0.0)
+        active_power[name] = (
+            profiles_df.loc[:, demand.index.map(REGON_HGV_PROFILES[site.location_type])]
+            .to_numpy()
+            .dot(demand.to_numpy(dtype=float))
+        )
+    active_power_df = pd.DataFrame(active_power, index=timeindex_full).loc[timeindex]
+    edisgo_obj.timeseries.add_component_time_series(
+        "loads_active_power", active_power_df
+    )
+    edisgo_obj.timeseries.add_component_time_series(
+        "loads_reactive_power",
+        pd.DataFrame(0.0, index=active_power_df.index, columns=names),
+    )
+    p_total = sites_gdf.p_set_aggregated_mw.sum()
+    logger.info(f"{len(names)} HGV charging sites with {p_total:.2f} MW integrated.")
+    return names
+
+
+def _query_regon_hgv_charging_sites(
+    edisgo_obj: EDisGo, scenario: str, engine: Engine
+) -> gpd.GeoDataFrame:
+    """Query the reGon HGV charging sites of the grid in voltage level 4 to 7."""
+    config = Config()
+    (charging_site,) = config.import_tables_from_oep(
+        engine, ["egon_ev_hgv_charging_site"], "demand"
+    )
+    demand_columns = [
+        col for profiles in REGON_HGV_PROFILES.values() for col in profiles
+    ]
+
+    with session_scope_egon_data(engine) as session:
+        srid = get_srid_of_db_table(session, charging_site.geom)
+        query = session.query(
+            charging_site.site_id,
+            charging_site.location_type,
+            charging_site.voltage_level,
+            charging_site.p_set_aggregated_mw,
+            *[getattr(charging_site, col) for col in demand_columns],
+            charging_site.geom,
+        ).filter(
+            charging_site.scenario == scenario,
+            charging_site.mv_grid_id == edisgo_obj.topology.id,
+            charging_site.voltage_level >= 4,
+        )
+
+        return gpd.read_postgis(
+            sql=query.statement,
+            con=query.session.bind,
+            geom_col="geom",
+            crs=f"EPSG:{srid}",
+            index_col="site_id",
+        ).rename_geometry("geometry")
+
+
+def _query_regon_hgv_profiles(scenario: str, engine: Engine) -> pd.DataFrame:
+    """
+    Query the normalised hourly HGV charging profiles of a reGon scenario.
+
+    Returns a dataframe with the time step (0 to 8759) as index and the profile
+    sector (e.g. "hgv_depot_n2") as columns.
+
+    """
+    config = Config()
+    (hgv_profile,) = config.import_tables_from_oep(
+        engine, ["egon_ev_hgv_profile"], "demand"
+    )
+
+    with session_scope_egon_data(engine) as session:
+        rows = (
+            session.query(hgv_profile.sector, hgv_profile.profile)
+            .filter(hgv_profile.scenario == scenario)
+            .all()
+        )
+    return pd.DataFrame({sector: profile for sector, profile in rows})

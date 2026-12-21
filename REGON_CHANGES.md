@@ -46,6 +46,30 @@ Hinweise:
   nicht (bestehendes Verhalten, nicht geändert).
 - Gebäude ohne Faktor fallen weiterhin ohne Warnung aus dem Ergebnis.
 
+Live-Test mit Netz 4 (40436) gegen `regon_dev_29-11`, alle konventionellen
+Lasten über `electricity_demand_oedb()` (1.079 Haushalte, 161 GHD, 2
+Industrie). In allen drei Szenarien bekommt jede Last ein Profil, ohne NaN
+und ohne Nullprofile.
+
+| | status2024 | reGon2037 | reGon2045 |
+|---|---|---|---|
+| Haushalte: Jahresverbrauch | 6.180 MWh | 4.642 MWh | 4.256 MWh |
+| Haushalte: Spitze der Summe | 2,0 MW | 1,5 MW | 1,4 MW |
+| GHD: Jahresverbrauch | 33.132 MWh | 24.820 MWh | 23.929 MWh |
+| GHD: Spitze der Summe | 8,7 MW | 6,7 MW | 6,4 MW |
+| Industrie: Jahresverbrauch | 3.414 MWh | 5.519 MWh | 6.329 MWh |
+| Industrie: Spitze der Summe | 0,4 MW | 0,7 MW | 0,8 MW |
+
+Gegenproben:
+
+- Der Haushaltsverbrauch fällt um denselben Faktor wie die deutschlandweite
+  Summe in `demand.egon_demandregio_hh` (2037: 0,75 zu 0,75; 2045: 0,69 zu
+  0,69).
+- Bei status2024 ist die Spitze von GHD (8,731 MW) und Industrie (0,432 MW)
+  genau die Summe der `p_set` aus ding0. Bei Haushalten liegt die ding0-Summe
+  höher (3,8 MW), weil ding0 die einzelnen Spitzen addiert, die nicht
+  gleichzeitig auftreten.
+
 ## 3. Wärmepumpen
 
 - `HeatPump.set_cop()` (`edisgo/network/heat.py`) nimmt den Parameter
@@ -195,6 +219,9 @@ und Gebäude-IDs wurden bei der Neuberechnung neu vergeben.
   (Netz 5, gemockte DB-Abfragen)
 - `tests/network/test_heat.py`: Szenario wird in `set_cop()` durchgereicht
 - `tests/network/test_timeseries.py`: Lastfluss mit Ladepunkten (Netz 5)
+- `tests/io/test_electromobility_import.py`: Import LKW-Laden (gemockte
+  DB-Abfragen, Netz 5, inkl. Worst Case und Lastfluss)
+- `tests/flex_opt/test_costs.py`: Netzanschlusskosten (Netz 5)
 - `tests/io/test_electromobility_import.py`: Import reGon-E-Mobilität mit
   gemockten DB-Abfragen (Netz 5). Die Ladestandorte liegen wie in der
   Datenbank in EPSG:3035. Getestet werden auch ein Heim-Standort, der zu weit
@@ -332,8 +359,154 @@ nicht fachlich bestätigt.
    Zeitschritt zu viel? Umgesetzt ist wie bei eGon
    `park_time = park_end - park_start + 1`.
 
+## 9. LKW-Laden (HGV) für reGon-Szenarien
+
+Neue Funktion `import_hgv_charging_from_regon(edisgo_obj, scenario, engine,
+timeindex=None)` in `edisgo/io/electromobility_import.py`. HGV-Daten gibt es
+nur für reGon2037 und reGon2045, nicht für status2024. Die ding0-Netze
+(status2024) enthalten daher keine LKW-Ladepunkte, der Import ist rein
+additiv.
+
+Datenquellen (Schema `demand`):
+
+| Tabelle | Verwendung |
+|---|---|
+| `egon_ev_hgv_charging_site` | Standorte des Netzes (`mv_grid_id`) mit Typ (`depot`, `highway`), Spannungsebene, `p_set_aggregated_mw`, Jahresenergie, Geometrie (EPSG:3035) |
+| `egon_ev_hgv_profile` | normierte Stundenprofile (8.760 Werte, Summe 1) je Sektor |
+| `egon_ev_hgv_charging_point`, `egon_ev_hgv_charging_event` | nicht verwendet |
+
+Ablauf:
+
+1. Jeder Standort wird ein Ladepunkt mit `p_set = p_set_aggregated_mw` und der
+   Spannungsebene aus der Datenbank, angeschlossen mit
+   `integrate_component_based_on_geolocation()`.
+2. Standorte auf Ebene 3 und höher werden nicht importiert, Ebene 4 kommt an
+   die MS-Station. So macht es eDisGo auch bei Generatoren (nur
+   `voltage_level >= 4`), Wärmepumpen und Speichern (bis 20 MW).
+3. Sektor `hpc` (wie Busdepots in ding0), `use_case` `hgv_depot` bzw.
+   `hgv_highway`, `source_id` `hgv_charging_site_<site_id>`. Der Abgleich der
+   PKW-Ladepunkte (Abschnitt 8) lässt diese Ladepunkte unverändert.
+4. Feste Zeitreihe, nicht flexibel: Jahresenergie × Profil. Depots:
+   `el_demand_N2/N3/N3S_mwh` mit `hgv_depot_n2/n3/n3s`. Autobahn:
+   `el_demand_day/night_mwh` mit `hgv_highway_day/night`. Blindleistung 0.
+   `apply_charging_strategy()` ändert diese Zeitreihen nicht.
+
+Geprüft mit der Datenbank (Netze 37792 und 38957): Die Jahressumme der
+Zeitreihe ist gleich der Energie in der Datenbank, die Spitze liegt bei jedem
+Standort unter `p_set_aggregated_mw`.
+
+Hinweise und offene Punkte:
+
+- In unseren Testnetzen 4 und 5 gibt es keine LKW-Standorte. Live getestet
+  mit den ding0-Netzen 38957 (6 Depots, Ebene 4 und 5) und 40283 (Autobahn,
+  Ebene 3 bis 5) aus `status2024_regon_dev_29-11` (nicht im Repo):
+
+  | Netz, Szenario | Standorte | Leistung | Anschlusskosten | Worst-Case-Lastfluss |
+  |---|---|---|---|---|
+  | 38957, reGon2037 | 6 (2 auf Ebene 4) | 28,0 MW | 413 kEUR, 4,6 km | konvergiert, v ≥ 0,66 |
+  | 38957, reGon2045 | 5 (1 auf Ebene 3 weggelassen) | 17,8 MW | 180 kEUR, 2,3 km | konvergiert, v ≥ 0,66 |
+  | 40283, reGon2037 | 2 Autobahn | 10,2 MW | 240 kEUR, 3,0 km | konvergiert, v ≥ 0,94 |
+  | 40283, reGon2045 | 1 (1 auf Ebene 3 weggelassen) | 19,1 MW | 285 kEUR, 2,9 km | konvergiert, v ≥ 0,94 |
+
+  Ebene 4 hängt jeweils an der MS-Station, Ebene 5 im MS-Netz.
+- An Autobahnen ist `p_set_aggregated_mw` kleiner als die Summe der
+  Ladepunkte (z. B. 2,09 statt 4,6 MW). Befund: In den getesteten Netzen ist
+  es genau die Spitze der Zeitreihe (Tag- plus Nachtprofil), z. B. 5,586 MW.
+  Bei Depots liegt die Spitze darunter. Dokumentiert ist das nicht.
+- Deutschlandweit liegen in reGon2045 rund 5,4 von 21,3 GW LKW-Ladeleistung
+  auf Ebene 3 und fehlen damit im Verteilnetz (reGon2037: rund 0,4 von
+  12,5 GW). Einzelne Standorte wechseln zwischen den Szenarien von Ebene 4
+  auf 3 (z. B. Standort 19979).
+- Kein Abgleich bei wiederholtem Import: Ein zweiter Aufruf fügt die
+  Standorte erneut hinzu.
+
+## 10. Netzanschlusskosten
+
+Neue Funktion `grid_connection_costs(edisgo_obj, buses_before)` in
+`edisgo/flex_opt/costs.py`. Sie berechnet die Kosten der Leitungen, die beim
+Anschluss neuer Anlagen neu gebaut werden, für alle Arten von Anlagen
+(Ladepunkte, LKW, Wärmepumpen, Speicher, Generatoren):
+
+```python
+buses_before = edisgo.topology.buses_df.index
+edisgo.import_heat_pumps(...)
+costs = grid_connection_costs(edisgo, buses_before)
+```
+
+- Gezählt werden Leitungen, die an einem neuen Bus mit angeschlossener Anlage
+  enden (die Stichleitung zur Anlage).
+- Nicht gezählt werden die zwei Teilstücke, die entstehen, wenn eine
+  bestehende Leitung für einen Abzweig aufgetrennt wird, denn dafür wird kein
+  neues Kabel verlegt. (`results.equipment_changes` enthält diese Teilstücke,
+  `grid_expansion_costs(without_generator_import=False)` zählt sie mit.)
+- Anlagen, die an einem bestehenden Bus angeschlossen werden (z. B. am
+  Gebäude), kosten nichts.
+- Kosten wie beim Netzausbau aus `line_expansion_costs()`: Kabel inkl.
+  Tiefbau je km aus der Config (`costs_cables`), Land oder Stadt je nach
+  Bevölkerungsdichte des Netzgebiets.
+- Ergebnis pro Leitung: `costs` (kEUR), `length` (km), `voltage_level`,
+  `components`.
+- Trafos werden beim Anschließen nicht neu gebaut und sind nicht enthalten.
+
+## 11. Hinweis zur Netzverstärkung (reGon2037/2045)
+
+Mit Netz 4 (40436), allen Wärmepumpen, Heimspeichern und Ladepunkten
+konvergiert der Worst-Case-Lastfluss ohne Ausbau nicht.
+`reinforce(catch_convergence_problems=True)` verstärkt das Netz, bricht aber
+in der Schlussprüfung ab ("Maximum allowed voltage deviation of 10%
+exceeded"): Ein Bus im NS-Netz 2233960000 liegt bei 0,899 pu.
+
+Ursache (in eDisGo, nicht in den Importen): Bei der Verstärkung wird das
+10-%-Band aufgeteilt (MS 1,5 %, Station 2 %, NS 6,5 %). Die 6,5 % im NS-Netz
+werden ab der tatsächlichen Spannung der NS-Sammelschiene gerechnet. Im
+NS-Lastfall ist das MS-Netz aber schon 2,5 % abgefallen (MS-Seite der
+Station 0,9746 pu, Sammelschiene 0,9643 pu). 0,9643 − 0,065 = 0,8993 pu
+erfüllt die Aufteilung, aber nicht die Schlussprüfung (≥ 0,9 pu).
+
+Getestet:
+
+| Variante | reGon2037 | reGon2045 |
+|---|---|---|
+| `reinforce()` zweimal aufrufen | Abbruch, gleicher Bus | nicht getestet |
+| `split_voltage_band=False` | Abbruch, Überspannung an NS-Sammelschiene | nicht getestet |
+| `lv_max_v_drop` = 6,0 % statt 6,5 % | OK, 17,2 Mio. €, v 0,907–1,030 | OK, 19,1 Mio. €, v 0,905–1,034 |
+
+Lösung ohne Codeänderung, nur für das eigene EDisGo-Objekt:
+
+```python
+edisgo.config["grid_expansion_allowed_voltage_deviations"]["lv_max_v_drop"] = 0.06
+edisgo.reinforce(catch_convergence_problems=True)
+```
+
+Ob 6,0 % fachlich passt, ist mit der Betreuung zu klären (Frage 10).
+
 ## Offene Punkte
 
-- Live-Importtest der Haushaltslasten mit den neuen Testnetzen.
-- E-Mobilität: offene Fragen in Abschnitt 8.
-- Weitere Punkte: HGV, Netzanschlusskosten.
+- HGV: Ein zweiter Aufruf von `import_hgv_charging_from_regon()` fügt die
+  Standorte doppelt ein (kein Abgleich, Abschnitt 9).
+
+### Fragen an die Betreuung
+
+Umgesetzt ist jeweils die genannte Variante, sie ist nicht fachlich bestätigt.
+
+1. Heim-Ladepunkte pro Gebäude oder pro Ladeort zusammenfassen? (umgesetzt:
+   pro Gebäude; Abschnitt 8, Frage 1)
+2. Behaltene Anlagen, deren Spannungsebene durch mehr Leistung steigt:
+   neu anschließen? (umgesetzt: bleiben am alten Anschluss, für Ladepunkte,
+   Wärmepumpen und Heimspeicher; Abschnitt 3 und 8, Frage 4)
+3. Ersatz durch einen anderen Typ am selben Ort: übernimmt die neue Anlage
+   den alten Anschluss? (Abschnitt 4, Frage 1)
+4. Welcher Radius gilt beim Abgleich über den Ort? (50 m; Abschnitt 4,
+   Frage 2)
+5. `park_end` geht bis 35040: exklusiv oder ein Zeitschritt zu viel?
+   (Abschnitt 8, Frage 7)
+6. LKW-Standorte auf Ebene 3 (in reGon2045 rund 25 % der LKW-Leistung) fehlen
+   im Verteilnetz. Ist das so gewollt? (Abschnitt 9)
+7. Wie entsteht `p_set_aggregated_mw` an Autobahnen? In den getesteten
+   Netzen ist es genau die Spitze der Zeitreihe. (Abschnitt 9)
+8. Heim-Standort, der die Spannungsebene wechselt, wird entfernt und neu
+   angeschlossen: gewollt? (Abschnitt 8, Frage 5)
+9. Werden die Netzanschlusskosten getrennt vom Netzausbau gebraucht?
+   (`grid_connection_costs()`, Abschnitt 10)
+10. Netzverstärkung: Ist es in Ordnung, den erlaubten Spannungsabfall im
+    NS-Netz für reGon2037/2045 auf 6,0 % zu senken? (Abschnitt 11)

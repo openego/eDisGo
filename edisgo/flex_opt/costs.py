@@ -379,3 +379,67 @@ def transformer_expansion_costs(edisgo_obj, transformer_names=None):
         ]
     )
     return costs_df
+
+
+def grid_connection_costs(edisgo_obj, buses_before):
+    """
+    Returns costs in kEUR of the lines built to connect new components.
+
+    New components (generators, loads and storage units) that are not connected to an
+    existing bus get a bus of their own and are connected to the grid by a new line,
+    e.g. in :attr:`~.EDisGo.integrate_component_based_on_geolocation`. This function
+    returns the costs of these lines. Lines created by splitting an existing line to
+    connect a component in between are not part of it, as no new cable is laid.
+    Components connected to an existing bus (e.g. at the bus of their building) do
+    not cause connection costs.
+
+    Typical usage::
+
+        buses_before = edisgo.topology.buses_df.index
+        edisgo.import_heat_pumps(...)
+        costs = grid_connection_costs(edisgo, buses_before)
+
+    Parameters
+    -----------
+    edisgo_obj : :class:`~.EDisGo`
+    buses_before : list(str) or :pandas:`pandas.Index<Index>`
+        Names of the buses in :attr:`~.network.topology.Topology.buses_df` before
+        the new components were connected.
+
+    Returns
+    -------
+    :pandas:`pandas.DataFrame<DataFrame>`
+        Dataframe with names of the connection lines in index and columns 'costs'
+        with costs of the line including earthwork in kEUR, 'length' in km,
+        'voltage_level' ('mv' or 'lv') and 'components' with the names of the
+        components the line connects (comma separated). Costs per km are taken from
+        the 'costs_cables' section of the grid expansion config, see
+        :func:`line_expansion_costs`.
+
+    """
+    topology = edisgo_obj.topology
+    components = pd.concat(
+        [
+            topology.generators_df.bus,
+            topology.loads_df.bus,
+            topology.storage_units_df.bus,
+        ]
+    )
+    new_buses = topology.buses_df.index.difference(pd.Index(buses_before))
+    new_component_buses = new_buses.intersection(components.unique())
+    lines_df = topology.lines_df[
+        topology.lines_df.bus0.isin(new_component_buses)
+        | topology.lines_df.bus1.isin(new_component_buses)
+    ]
+
+    costs = line_expansion_costs(edisgo_obj, lines_df.index)
+    costs["costs"] = costs.costs_earthworks + costs.costs_cable * lines_df.num_parallel
+    costs["length"] = lines_df.length
+    component_bus = lines_df.bus1.where(
+        lines_df.bus1.isin(new_component_buses), lines_df.bus0
+    )
+    names_per_bus = components.groupby(components).apply(
+        lambda comps: ", ".join(comps.index)
+    )
+    costs["components"] = component_bus.map(names_per_bus)
+    return costs.loc[:, ["costs", "length", "voltage_level", "components"]]
