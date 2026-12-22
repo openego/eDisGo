@@ -252,6 +252,8 @@ linkcheck_ignore = [
     r"https://pandoc.org",
     # IOP Science returns 403 to the CI bot, link is correct
     r"https://iopscience.iop.org/.*",
+    # uni-flensburg.de times out in CI, link is correct
+    r"https://www.uni-flensburg.de/fileadmin/.*",
 ]
 
 # Add any paths that contain templates here, relative to this directory.
