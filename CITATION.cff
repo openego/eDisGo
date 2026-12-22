@@ -15,8 +15,8 @@ abstract: >-
   storage and demand-side management with a multi-period optimal power flow.
 type: software
 license: AGPL-3.0-or-later
-version: 0.4.0
-date-released: "2026-12-11"
+version: 0.4.1
+date-released: "2026-12-22"
 repository-code: "https://github.com/openego/eDisGo"
 url: "https://edisgo.readthedocs.io/"
 keywords:

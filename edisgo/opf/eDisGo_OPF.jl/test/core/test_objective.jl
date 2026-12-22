@@ -340,12 +340,12 @@ end
 
     @testset "line loading term" begin
         ll = PowerModels.var(pm, 1, :ll)
-        # `cost * length` of the fixture is 10 * 1 for every branch.
+        # `cost` of the fixture is 10 for every branch.
         for arc in ((1, 1, 2), (2, 2, 3))
-            @test objective_coeff(pm.model, ll[arc]) ≈ factor_ll * 10.0 * 1.0 atol = 1e-12
+            @test objective_coeff(pm.model, ll[arc]) ≈ factor_ll * 10.0 atol = 1e-12
         end
         # The `-1` of `(ll - 1)` lands in the constant term.
-        @test objective_constant(pm.model) ≈ -factor_ll * 2 * 10.0 * 1.0 atol = 1e-12
+        @test objective_constant(pm.model) ≈ -factor_ll * 2 * 10.0 atol = 1e-12
 
         # `ll` exists only for the storage-free branches and only in network 1 —
         # the maximum line loading is shared across all time steps.
@@ -357,8 +357,10 @@ end
         @test objective_num_linear(pm.model) == 2 * 3 + 2 + 2 * 2
     end
 
-    @testset "cost and length per branch" begin
-        # The weight of a branch is its own `cost * length` …
+    @testset "cost per branch, length not again" begin
+        # The weight of a branch is its own `cost`. `cost` already holds the
+        # length (per-km cost × length), so a longer branch with the same `cost`
+        # weighs the same …
         d = TestUtils.small_network(opf_version=1, num_steps=1)
         d["branch"]["1"]["cost"] = 20.0
         d["branch"]["2"]["length"] = 3.0
@@ -366,8 +368,8 @@ end
         pm_c = objective_flex_model(d)
         ll = PowerModels.var(pm_c, 1, :ll)
         @test objective_coeff(pm_c.model, ll[(1, 1, 2)]) ≈ factor_ll * 20.0 atol = 1e-12
-        @test objective_coeff(pm_c.model, ll[(2, 2, 3)]) ≈ factor_ll * 3 * 10.0 atol = 1e-12
-        @test objective_constant(pm_c.model) ≈ -factor_ll * (20.0 + 30.0) atol = 1e-12
+        @test objective_coeff(pm_c.model, ll[(2, 2, 3)]) ≈ factor_ll * 10.0 atol = 1e-12
+        @test objective_constant(pm_c.model) ≈ -factor_ll * (20.0 + 10.0) atol = 1e-12
         # … and the storage branch has no `ll` variable at all.
         @test Set(ll.axes[1]) == Set([(1, 1, 2), (2, 2, 3)])
     end
@@ -573,6 +575,13 @@ end
         @test !haskey(PowerModels.var(pm, 2), :ll)
         # Plus the two heat balance slacks per network.
         @test objective_num_linear(pm.model) == 2 * 3 + 2 + 2 * 2
+
+        # As in version 1 the length does not enter the weight a second time.
+        d = TestUtils.small_network(opf_version=3, num_steps=1, overlying_grid=true)
+        d["branch"]["2"]["length"] = 3.0
+        pm_l = objective_flex_model(d)
+        @test objective_coeff(pm_l.model, PowerModels.var(pm_l, 1, :ll)[(2, 2, 3)]) ≈
+              factor_ll * 10.0 atol = 1e-12
     end
 
     @testset "HV slack terms" begin

@@ -1,0 +1,21 @@
+Release v0.4.1
+================
+
+Release date: December 22, 2026
+
+Changes
+-------
+
+* The objective of ``opf_version`` 1 and 3 counted the line length twice in the
+  weight of the maximum line loading, so the weight grew with the square of the
+  length and LV lines, almost all shorter than 1 km, counted far less than MV lines.
+  The length now counts once, as in the formulation the OPF is based on
+  (openego/eDisGo#896). This changes the results of both versions
+* Each dispatchable generator now gets the dispatch of its eTraGo carrier in task
+  ``import_overlying_grid_data``. eGo names the dispatch by carrier: CHP plants,
+  marked by ``p_nom_th``, follow ``gas_CHP`` or ``biomass_CHP`` and hydro plants
+  ``run_of_river``. Before, the columns were matched to the generator type, so CHP
+  and hydro plants kept the constant 0.7 p.u. of task ``oedb_ts`` and all biomass
+  plants followed the dispatch of the biomass plants without heat. Generators
+  without a matching carrier keep their time series, and a warning names them.
+  This changes the results of all runs with eTraGo data, from eTraGo or from CSV
