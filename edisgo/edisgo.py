@@ -1942,9 +1942,7 @@ class EDisGo:
             len(aggregate_generators_by_cols) > 0
             and not self.topology.generators_df.empty
         ):
-            gens_groupby = self.topology.generators_df.groupby(
-                aggregate_generators_by_cols
-            )
+            gens_groupby = self.topology.generators_df.groupby(aggregate_generators_by_cols, dropna=False)
             naming = "Generators_{}"
 
             # set up new generators_df
