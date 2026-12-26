@@ -600,7 +600,12 @@ class EDisGo:
             is relabelled to the reference year.
 
         """
-        engine = kwargs["engine"] if "engine" in kwargs else egon_engine()
+        engine = kwargs.get("engine")
+        if "engine" not in kwargs and any(
+            isinstance(ts, str) and ts == "oedb"
+            for ts in (fluctuating_generators_ts, conventional_loads_ts)
+        ):
+            engine = egon_engine()
         if self.timeseries.timeindex.empty and kwargs.get("timeindex", None) is None:
             # sets TimeSeries.timeindex to the full reference year, with a warning
             timeseries_import._timeindex_helper_func(self)

@@ -5,3 +5,7 @@ Release date: not yet released
 
 Changes
 -------
+
+
+* ``set_time_series_active_power_predefined`` now only creates a database engine when time series are retrieved from the OEDB. `PR #903 <https://github.com/openego/eDisGo/pull/903>`_
+

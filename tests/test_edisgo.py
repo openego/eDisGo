@@ -554,6 +554,33 @@ class TestEDisGo:
             )
             assert edisgo_object.timeseries.loads_active_power[load_name].notna().all()
 
+    def test_set_time_series_active_power_predefined_no_engine_without_oedb(
+        self, monkeypatch
+    ):
+        def fail_if_called():
+            raise AssertionError("egon_engine should not be called")
+
+        monkeypatch.setattr(edisgo_module, "egon_engine", fail_if_called)
+        timeindex = pd.date_range("1/1/2011 12:00", periods=2, freq="H")
+        self.edisgo.timeseries.timeindex = timeindex
+        self.edisgo.set_time_series_active_power_predefined(
+            fluctuating_generators_ts=pd.DataFrame(
+                data={"wind": [5, 6]}, index=timeindex
+            ),
+            fluctuating_generators_names=["GeneratorFluctuating_8"],
+            dispatchable_generators_ts=pd.DataFrame(
+                data={"other": [5, 6]}, index=timeindex
+            ),
+            dispatchable_generators_names=["Generator_1"],
+            conventional_loads_ts="demandlib",
+            conventional_loads_names=[
+                "Load_residential_LVGrid_3_2",
+                "Load_residential_LVGrid_3_3",
+            ],
+        )
+        assert self.edisgo.timeseries.generators_active_power.shape == (2, 2)
+        assert self.edisgo.timeseries.loads_active_power.shape == (2, 2)
+
     def test_set_time_series_reactive_power_control(self):
         # set active power time series for fixed cosphi
         timeindex = pd.date_range("1/1/1970", periods=3, freq="H")
