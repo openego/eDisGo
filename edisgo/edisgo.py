@@ -601,7 +601,7 @@ class EDisGo:
 
         """
         engine = kwargs.get("engine")
-        if engine is None and any(
+        if "engine" not in kwargs and any(
             isinstance(ts, str) and ts == "oedb"
             for ts in (fluctuating_generators_ts, conventional_loads_ts)
         ):
