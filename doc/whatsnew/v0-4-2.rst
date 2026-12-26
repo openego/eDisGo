@@ -5,3 +5,9 @@ Release date: not yet released
 
 Changes
 -------
+
+
+* Fixed ``aggregate_components`` silently dropping loads and generators
+  whose grouping column contains NaN.
+
+
