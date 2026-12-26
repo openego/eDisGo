@@ -1468,6 +1468,41 @@ class TestEDisGo:
         # test that analyze does not fail
         self.edisgo.analyze()
 
+    def test_aggregate_components_keeps_nan_groups(self):
+        self.edisgo.set_time_series_worst_case_analysis()
+        loads_df = self.edisgo.topology.loads_df
+        generators_df = self.edisgo.topology.generators_df
+        loads_df.loc[loads_df.index[0], "sector"] = np.nan
+        generators_df.loc[generators_df.index[0], "type"] = np.nan
+        p_set_total = loads_df.p_set.sum()
+        p_nom_total = generators_df.p_nom.sum()
+        demand_total = self.edisgo.timeseries.loads_active_power.sum().sum()
+        feedin_total = (
+            self.edisgo.timeseries.generators_active_power.sum().sum()
+        )
+
+        self.edisgo.aggregate_components(
+            aggregate_loads_by=["bus", "type", "sector"],
+            aggregate_generators_by=["bus", "type"],
+        )
+
+        assert self.edisgo.topology.loads_df.sector.isna().any()
+        assert self.edisgo.topology.generators_df.type.isna().any()
+        assert self.edisgo.topology.loads_df.p_set.sum() == pytest.approx(
+            p_set_total
+        )
+        assert self.edisgo.topology.generators_df.p_nom.sum() == pytest.approx(
+            p_nom_total
+        )
+        assert (
+            self.edisgo.timeseries.loads_active_power.sum().sum()
+            == pytest.approx(demand_total)
+        )
+        assert (
+            self.edisgo.timeseries.generators_active_power.sum().sum()
+            == pytest.approx(feedin_total)
+        )
+
     def test_import_electromobility(self):
         """
         Test import from directories.
