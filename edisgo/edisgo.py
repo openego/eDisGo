@@ -1950,7 +1950,7 @@ class EDisGo:
             # set up new generators_df
             gens_df_grouped = gens_groupby.sum().reset_index()
             gens_df_grouped["name"] = gens_df_grouped.apply(
-                lambda _: naming.format("_".join(_.loc[aggregate_generators_by_cols])),
+                lambda _: naming.format("_".join(map(str, _.loc[aggregate_generators_by_cols]))),
                 axis=1,
             )
             gens_df_grouped["control"] = "PQ"
@@ -1970,13 +1970,13 @@ class EDisGo:
 
         # aggregate loads
         if len(aggregate_loads_by_cols) > 0 and not self.topology.loads_df.empty:
-            loads_groupby = self.topology.loads_df.groupby(aggregate_loads_by_cols)
+            loads_groupby = self.topology.loads_df.groupby(aggregate_loads_by_cols, dropna=False)
             naming = "Loads_{}"
 
             # set up new loads_df
             loads_df_grouped = loads_groupby.sum().reset_index()
             loads_df_grouped["name"] = loads_df_grouped.apply(
-                lambda _: naming.format("_".join(_.loc[aggregate_loads_by_cols])),
+                lambda _: naming.format("_".join(map(str, _.loc[aggregate_loads_by_cols]))),
                 axis=1,
             )
             self.topology.loads_df = loads_df_grouped.set_index("name")
