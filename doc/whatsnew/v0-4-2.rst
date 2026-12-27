@@ -5,3 +5,5 @@ Release date: not yet released
 
 Changes
 -------
+* Fixed EDisGo instances sharing their config and stacking grid-id logger filters. `PR 904 <https://github.com/openego/eDisGo/pull/904>`_
+
