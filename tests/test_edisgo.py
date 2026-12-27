@@ -2793,15 +2793,3 @@ def test_logger_filter_not_stacked():
         assert len(filters) <= 1
         assert handler.formatter._fmt.count("MVGrid") <= 1
 
-
-
-
-
-
-
-
-
-
-
-
-
