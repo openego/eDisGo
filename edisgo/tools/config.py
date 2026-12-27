@@ -399,7 +399,7 @@ class Config:
             for conf in config_files:
                 load_config(filename=f"{conf}.cfg", config_dir=config_path)
 
-        config_dict = cfg._sections
+        config_dict = copy.deepcopy(cfg._sections)
 
         # convert numeric values to float
         for sec, subsecs in config_dict.items():

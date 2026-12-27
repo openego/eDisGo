@@ -2772,3 +2772,24 @@ class TestEDisGoFunc:
 
         # delete zip file
         os.remove(zip_file)
+
+
+
+def test_config_not_shared_between_instances():
+    edisgo_1 = EDisGo()
+    edisgo_2 = EDisGo()
+    edisgo_1.config["grid_expansion"]["upper_voltage_thresholds"] = 1.1
+    assert edisgo_2.config["grid_expansion"]["upper_voltage_thresholds"] != 1.1
+
+
+
+def test_logger_filter_not_stacked():
+    EDisGo()
+    EDisGo()
+    for handler in logging.getLogger("edisgo").handlers:
+        filters = [
+            f for f in handler.filters if getattr(f, "__name__", "") == "add_grid_id_filter"
+        ]
+        assert len(filters) <= 1
+        assert handler.formatter._fmt.count("MVGrid") <= 1
+

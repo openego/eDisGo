@@ -217,13 +217,16 @@ class EDisGo:
 
             logger_edisgo = logging.getLogger("edisgo")
             for handler in logger_edisgo.handlers:
-                fmt = handler.formatter._fmt
+                fmt = handler.formatter._fmt.replace(" - MVGrid(%(grid_id)s)", "")
                 colon_idx = fmt.index(":")
                 formatter_str = (
                     f"{fmt[:colon_idx]} - MVGrid(%(grid_id)s){fmt[colon_idx:]}"
                 )
                 formatter = logging.Formatter(formatter_str)
                 handler.setFormatter(formatter)
+                handler.filters = [                    f                    
+                                                       for f in handler.filters                    
+                                                       if getattr(f, "__name__", "") != "add_grid_id_filter"                ]                
                 handler.addFilter(add_grid_id_filter)
 
     @property
