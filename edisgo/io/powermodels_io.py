@@ -2324,11 +2324,23 @@ def aggregate_parallel_transformers(psa_net):
 
     """
     psa_trafos = psa_net.transformers
+    # Transformer r/x are per unit on each transformer's own s_nom, while
+    # calculate_impedance_for_parallel_components expects ohmic values.
+    # Dividing by s_nom gives values proportional to the ohmic impedance
+    # (the common voltage factor cancels); they are converted back to
+    # per unit on the aggregated s_nom below.
+    psa_trafos = psa_trafos.assign(
+        r=psa_trafos.r / psa_trafos.s_nom,
+        x=psa_trafos.x / psa_trafos.s_nom,
+    )
     trafo_df = (
         psa_trafos.groupby(by=[psa_trafos.bus0, psa_trafos.bus1])[["r", "x", "s_nom"]]
         .apply(calculate_impedance_for_parallel_components)
         .reset_index()
     )
+    # Convert back to per unit on the aggregated s_nom.
+    trafo_df["r"] *= trafo_df["s_nom"]
+    trafo_df["x"] *= trafo_df["s_nom"]
     psa_trafos.index = [index[:-2] for index in psa_trafos.index]
     psa_trafos = psa_trafos[~psa_trafos.index.duplicated(keep="first")]
     psa_trafos = (

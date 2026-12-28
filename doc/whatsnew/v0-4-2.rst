@@ -5,3 +5,13 @@ Release date: not yet released
 
 Changes
 -------
+* Parallel transformers aggregated for the PowerModels export now keep
+  their per-unit impedance on the aggregated ``s_nom``. Before, the
+  per-unit ``r``/``x`` were combined as if they were ohmic values, so
+  two identical transformers got half the per-unit impedance on the
+  doubled rating (openego/eDisGo#905).
+
+
+
+
+
