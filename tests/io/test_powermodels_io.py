@@ -1,5 +1,6 @@
 import copy
 import warnings
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -9,6 +10,42 @@ from edisgo import EDisGo
 from edisgo.io import powermodels_io
 from edisgo.io.powermodels_io import _get_time_elapsed_in_hours
 from edisgo.tools.tools import aggregate_district_heating_components
+
+
+def test_aggregate_parallel_transformers():
+    # r/x are per unit on each transformer's own s_nom, so two identical
+    # transformers in parallel keep the same per-unit impedance on the
+    # doubled s_nom.
+    transformers = pd.DataFrame(
+        {
+            "bus0": ["bus0", "bus0"],
+            "bus1": ["bus1", "bus1"],
+            "r": [0.01, 0.01],
+            "x": [0.05, 0.05],
+            "s_nom": [1.0, 1.0],
+        },
+        index=["trafo_1", "trafo_2"],
+    )
+    aggregated = powermodels_io.aggregate_parallel_transformers(
+        SimpleNamespace(transformers=transformers)
+    )
+    assert len(aggregated) == 1
+    row = aggregated.iloc[0]
+    assert row["s_nom"] == pytest.approx(2.0)
+    assert row["r"] == pytest.approx(0.01)
+    assert row["x"] == pytest.approx(0.05)
+
+    # The same holds for different ratings: the ohmic impedance is
+    # proportional to r / s_nom, so a 2 MVA and a 1 MVA unit with the
+    # same per-unit impedance aggregate to that impedance on 3 MVA.
+    transformers["s_nom"] = [2.0, 1.0]
+    aggregated = powermodels_io.aggregate_parallel_transformers(
+        SimpleNamespace(transformers=transformers)
+    )
+    row = aggregated.iloc[0]
+    assert row["s_nom"] == pytest.approx(3.0)
+    assert row["r"] == pytest.approx(0.01)
+    assert row["x"] == pytest.approx(0.05)
 
 
 class TestPowermodelsIO:
