@@ -20,9 +20,37 @@ def test_merge_opf_time_frames_keeps_first_interval_columns():
     second = pd.DataFrame(
         {"a": [3.0, 4.0], "b": [5.0, 6.0]}, index=timeindex[2:]
     )
+    empty = SimpleNamespace(_attributes=lambda: [])
+    opf_results = SimpleNamespace(
+        slack_generator_t=pd.DataFrame(),
+        hv_requirement_slacks_t=pd.DataFrame(),
+        lines_t=empty,
+        heat_storage_t=empty,
+        grid_slacks_t=empty,
+        battery_storage_t=empty,
+    )
+    snapshots = [
+        {
+            "slack_generator_t": pd.DataFrame(),
+            "hv_requirement_slacks_t": first,
+            "lines_t": {},
+            "heat_storage_t": {},
+            "grid_slacks_t": {},
+            "battery_storage_t": {},
+        },
+        {
+            "slack_generator_t": pd.DataFrame(),
+            "hv_requirement_slacks_t": second,
+            "lines_t": {},
+            "heat_storage_t": {},
+            "grid_slacks_t": {},
+            "battery_storage_t": {},
+        },
+    ]
 
-    merged = _merge_opf_time_frames([first, second])
+    _merge_opf_time_frames(opf_results, snapshots)
 
+    merged = opf_results.hv_requirement_slacks_t
     assert list(merged.columns) == ["a"]
     assert list(merged["a"]) == [1.0, 2.0, 3.0, 4.0]
 
