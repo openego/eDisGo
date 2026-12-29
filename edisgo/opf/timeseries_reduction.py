@@ -84,16 +84,16 @@ def get_steps_curtailment(edisgo_obj, percentage=0.5):
     # Select most critical steps based on voltage violations
     voltage_scores = _scored_critical_overvoltage(edisgo_obj)
     num_steps_voltage = int(len(voltage_scores) * percentage)
-    steps = steps.append(voltage_scores[:num_steps_voltage].index)
+    steps = steps.union(voltage_scores[:num_steps_voltage].index)
 
     # Always add worst cases
-    steps = steps.append(get_steps_storage(edisgo_obj, window=0))
+    steps = steps.union(get_steps_storage(edisgo_obj, window=0))
 
     if len(steps) == 0:
         logger.warning("No critical steps detected. No network expansion required.")
 
     # Strip duplicates
-    return pd.DatetimeIndex(steps.unique())
+    return pd.DatetimeIndex(steps.unique()).sort_values()
 
 
 def get_steps_storage(edisgo_obj, window=5):
@@ -126,7 +126,7 @@ def get_steps_storage(edisgo_obj, window=5):
     # Get periods with current violations
     crit_lines = check_tech_constraints.mv_line_max_relative_overload(edisgo_obj)
 
-    crit_periods = crit_nodes["time_index"].append(crit_lines["time_index"]).unique()
+    crit_periods = pd.concat([crit_nodes["time_index"], crit_lines["time_index"]]).unique()
 
     reduced = []
     window_period = pd.Timedelta(window, unit="h")
@@ -138,12 +138,12 @@ def get_steps_storage(edisgo_obj, window=5):
         )
 
     # strip duplicates
-    reduced = set(reduced)
+    reduced = set(reduced) & set(edisgo_obj.timeseries.timeindex)
 
     if len(reduced) == 0:
         logger.warning("No critical steps detected. No network expansion required.")
 
-    return pd.DatetimeIndex(reduced)
+    return pd.DatetimeIndex(sorted(reduced))
 
 
 def get_linked_steps(cluster_params, num_steps=24, keep_steps=[]):

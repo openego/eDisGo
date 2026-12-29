@@ -88,7 +88,7 @@ def _with_freq(index):
     ``timeindex[-1] + timeindex.freq`` and break on ``freq is None``. This
     re-attaches the freq when the index is regularly spaced (a no-op otherwise).
     """
-    if index.freq is not None or len(index) < 2:
+    if index.freq is not None or len(index) < 3:
         return index
     inferred = pd.infer_freq(index)
     if inferred is not None:
@@ -159,7 +159,7 @@ def _merge_opf_time_frames(opf_results, snapshots):
         frames = [f for f in frames if f is not None and not f.empty]
         if not frames:
             return pd.DataFrame()
-        return pd.concat(frames).sort_index()
+        return pd.concat(frames).sort_index().reindex(columns=frames[0].columns)
 
     for attr in _OPF_FLAT_TIME_FRAMES:
         setattr(opf_results, attr, _concat([s[attr] for s in snapshots]))
