@@ -694,7 +694,7 @@ def make_busmap_feeders(
     def make_name(number_of_feeder_node):
         if number_of_feeder_node == 0:
             name = transformer_node
-        elif mvgd_id == grid_id:
+        elif is_mv_grid:
             name = (
                 "Bus_mvgd_"
                 + str(mvgd_id)
@@ -739,6 +739,7 @@ def make_busmap_feeders(
 
     for grid in grid_list:
         grid_id = grid.id
+        is_mv_grid = type(grid).__name__ == "MVGrid"
         v_grid = grid.nominal_voltage
         logger.debug(f"Make busmap for grid: {grid}, v_nom={v_grid}")
 
@@ -906,7 +907,7 @@ def make_busmap_main_feeders(
     def make_name(number_of_feeder_node):
         if number_of_feeder_node == 0:
             name = transformer_node
-        elif mvgd_id == grid_id:
+        elif is_mv_grid:
             name = (
                 "Bus_mvgd_"
                 + str(mvgd_id)
@@ -959,6 +960,7 @@ def make_busmap_main_feeders(
 
     for grid in grid_list:
         grid_id = grid.id
+        is_mv_grid = type(grid).__name__ == "MVGrid"
         v_grid = grid.nominal_voltage
         logger.debug(f"Make busmap for grid: {grid}, v_nom={v_grid}")
 
