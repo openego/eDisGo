@@ -22,6 +22,23 @@ class TestSpatialComplexityReduction:
         make_pseudo_coordinates(edisgo_root)
         return edisgo_root
 
+    def test_make_busmap_lv_grid_with_mv_grid_id(self, test_edisgo_obj):
+        mv_id = test_edisgo_obj.topology.mv_grid.id
+        lv_grid = test_edisgo_obj.topology.mv_grid.lv_grids[0]
+        lv_grid.id = mv_id
+        for cluster_area in ["feeder", "main_feeder"]:
+            busmap_df = spatial_complexity_reduction.make_busmap(
+                test_edisgo_obj,
+                mode="kmeansdijkstra",
+                cluster_area=cluster_area,
+                reduction_factor=0.25,
+            )
+            lv_new_buses = busmap_df.loc[lv_grid.buses_df.index, "new_bus"]
+            assert lv_new_buses.str.contains(f"_lvgd_{mv_id}_").any()
+            assert not lv_new_buses.str.fullmatch(
+                rf"Bus_mvgd_{mv_id}_F\d+_B\d+"
+            ).any()
+
     def setup_busmap_df(self, edisgo_obj):
         busmap_df = spatial_complexity_reduction.make_busmap(
             edisgo_obj,
