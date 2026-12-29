@@ -456,6 +456,7 @@ class Topology:
     @transformers_df.setter
     def transformers_df(self, df):
         self._transformers_df = df
+        self._rings = None
 
     @property
     def transformers_hvmv_df(self):
@@ -483,6 +484,7 @@ class Topology:
     @transformers_hvmv_df.setter
     def transformers_hvmv_df(self, df):
         self._transformers_hvmv_df = df
+        self._rings = None
 
     @property
     def lines_df(self):
@@ -547,6 +549,7 @@ class Topology:
     @lines_df.setter
     def lines_df(self, df):
         self._lines_df = df
+        self._rings = None
 
     @property
     def buses_df(self):
@@ -599,6 +602,7 @@ class Topology:
         df.loc[buses_in_building, "in_building"] = True
         df.loc[~df.index.isin(buses_in_building), "in_building"] = False
         self._buses_df = df
+        self._rings = None
 
     @property
     def switches_df(self):
@@ -647,6 +651,7 @@ class Topology:
     @switches_df.setter
     def switches_df(self, df):
         self._switches_df = df
+        self._rings = None
 
     @property
     def charging_points_df(self):
@@ -831,7 +836,7 @@ class Topology:
             buses within that ring.
 
         """
-        if hasattr(self, "_rings"):
+        if getattr(self, "_rings", None) is not None:
             return self._rings
         else:
             # close switches
@@ -969,7 +974,7 @@ class Topology:
         )
 
         components["switches"] = self.switches_df.loc[
-            self.switches_df.bus_closed == bus_name
+            (self.switches_df.bus_closed == bus_name) | (self.switches_df.bus_open == bus_name)
         ]
 
         return components
@@ -1654,6 +1659,7 @@ class Topology:
 
         # drop line
         self._lines_df = self.lines_df.drop(name)
+        self._rings = None
 
         # drop buses if no other elements are connected
         if remove_bus0:
@@ -1690,6 +1696,7 @@ class Topology:
             )
         else:
             self._buses_df = self.buses_df.drop(name)
+            self._rings = None
 
     def update_number_of_parallel_lines(self, lines_num_parallel):
         """
