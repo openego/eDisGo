@@ -331,7 +331,7 @@ def _scored_most_critical_voltage_issues_time_interval(
     voltage_diff_feeder = voltage_diff.copy()
     voltage_diff_feeder.columns = columns
     voltage_diff_feeder = (
-        voltage_diff.transpose().reset_index().groupby(by="Bus").max().transpose()
+        voltage_diff_feeder.transpose().groupby(level=0).max().transpose()
     )
 
     if weight_by_costs:
