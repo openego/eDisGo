@@ -1,9 +1,49 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from edisgo import EDisGo
 from edisgo.tools import temporal_complexity_reduction as temp_red
+
+
+def test_voltage_issues_scored_per_feeder(monkeypatch):
+    # Two buses on feeder_1 count once (their maximum), not twice, so the
+    # interval on feeder_2 outranks the earlier one.
+    timesteps = pd.date_range("2020-01-01", periods=6, freq="h")
+    voltage_diff = pd.DataFrame(
+        [
+            [0.1, 0.1, 0.0],
+            [0.1, 0.1, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.15],
+            [0.0, 0.0, 0.15],
+        ],
+        index=timesteps,
+        columns=pd.Index(["bus_1", "bus_2", "bus_3"], name="Bus"),
+    )
+    monkeypatch.setattr(
+        temp_red.check_tech_constraints,
+        "voltage_deviation",
+        lambda edisgo_obj: voltage_diff,
+    )
+    topology = SimpleNamespace(
+        buses_df=pd.DataFrame(
+            {"grid_feeder": ["feeder_1", "feeder_1", "feeder_2"]},
+            index=["bus_1", "bus_2", "bus_3"],
+        ),
+        mv_grid=SimpleNamespace(lv_grids=[]),
+        assign_feeders=lambda mode=None: None,
+    )
+    ts_crit = temp_red._scored_most_critical_voltage_issues_time_interval(
+        SimpleNamespace(topology=topology),
+        2,
+        time_steps_per_day=1,
+        weight_by_costs=False,
+    )
+    assert (ts_crit.loc[0, "time_steps"] == timesteps[4:]).all()
 
 
 class TestTemporalComplexityReduction:
