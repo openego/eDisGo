@@ -272,3 +272,20 @@ class TestIntervalHelpers:
             temp_red.get_most_critical_time_steps(object(), by="bogus")
         with pytest.raises(ValueError, match="power_flow.*residual_load"):
             temp_red.get_most_critical_time_intervals(object(), by="bogus")
+
+    def test_select_two_intervals_sub_hourly(self):
+        load = pd.date_range("2035-01-01 00:00", periods=2, freq="15min")
+        feedin = pd.date_range("2035-01-01 00:15", periods=2, freq="15min")
+        result = temp_red.select_two_intervals([load], [feedin])
+        expected = pd.date_range("2035-01-01 00:00", periods=3, freq="15min")
+        assert len(result) == 1 and result[0].equals(expected)
+
+    def test_troubleshooting_mode_raises_when_no_fraction_works(self):
+        class FakeEDisGo:
+            def analyze(self, **kwargs):
+                raise RuntimeError("does not converge")
+
+        with pytest.raises(
+            ValueError, match="did not converge for smallest reduction"
+        ):
+            temp_red._troubleshooting_mode(FakeEDisGo(), scale_timeseries=0.3)
