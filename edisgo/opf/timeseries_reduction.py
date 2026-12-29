@@ -93,7 +93,7 @@ def get_steps_curtailment(edisgo_obj, percentage=0.5):
         logger.warning("No critical steps detected. No network expansion required.")
 
     # Strip duplicates
-    return pd.DatetimeIndex(steps.unique())
+    return pd.DatetimeIndex(steps.unique()).sort_values()
 
 
 def get_steps_storage(edisgo_obj, window=5):
@@ -138,12 +138,12 @@ def get_steps_storage(edisgo_obj, window=5):
         )
 
     # strip duplicates
-    reduced = set(reduced)
+    reduced = set(reduced) & set(edisgo_obj.timeseries.timeindex)
 
     if len(reduced) == 0:
         logger.warning("No critical steps detected. No network expansion required.")
 
-    return pd.DatetimeIndex(reduced)
+    return pd.DatetimeIndex(sorted(reduced))
 
 
 def get_linked_steps(cluster_params, num_steps=24, keep_steps=[]):
