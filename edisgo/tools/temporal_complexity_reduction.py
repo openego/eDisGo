@@ -620,7 +620,7 @@ def _troubleshooting_mode(
             iter_start = scale_timeseries - 0.1
         else:
             iter_start = 0.8
-        for fraction in np.arange(iter_start, 0.0, step=-0.1):
+        for fraction in np.round(np.arange(iter_start, 0.0, step=-0.1), 10):
             try:
                 edisgo_obj.analyze(
                     mode=mode,
@@ -704,9 +704,9 @@ def select_two_intervals(load_case, feedin_case):
 
     # no non-overlapping pair -> concatenate the two most critical intervals
     merged = top.union(feedin_case[0]).sort_values()
-    start, end = merged.min(), merged.max()
-    freq = pd.infer_freq(top) or "H"
-    return [pd.date_range(start=start, end=end, freq=freq)]
+    # Return the union as-is: rebuilding it from an inferred frequency
+    # drops sub-hourly time steps when the frequency cannot be inferred.
+    return [merged]
 
 
 def _build_centered_interval(
