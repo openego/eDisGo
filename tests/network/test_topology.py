@@ -112,6 +112,21 @@ class TestTopology:
         # test if rings have expected elements
         assert ring == rings_ding0_test_network_1
 
+    def test_rings_recomputed_after_topology_change(self):
+        assert len(self.topology.rings) == 2
+        line_name = self.topology.add_line(
+            "Bus_BranchTee_LVGrid_3_2", "Bus_BranchTee_LVGrid_3_5", 0.1, x=0.1, r=0.1
+        )
+        assert len(self.topology.rings) == 3
+        self.topology.remove_line(line_name)
+        assert len(self.topology.rings) == 2
+
+    def test_switch_found_at_bus_open(self):
+        bus_open = self.topology.switches_df.at["circuit_breaker_1", "bus_open"]
+        components = self.topology.get_connected_components_from_bus(bus_open)
+        assert "circuit_breaker_1" in components["switches"].index
+        assert not self.topology._check_bus_for_removal(bus_open)
+
     def test_get_connected_lines_from_bus(self):
         """Test get_connected_lines_from_bus method."""
 
