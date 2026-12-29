@@ -22,7 +22,7 @@ class TestSpatialComplexityReduction:
         make_pseudo_coordinates(edisgo_root)
         return edisgo_root
 
-    def test_make_busmap_lv_grid_with_mv_grid_id(self, test_edisgo_obj):
+    def test_make_busmap_lv_grid_with_mv_grid_id(self, test_edisgo_obj): 
         mv_id = test_edisgo_obj.topology.mv_grid.id
         lv_grid = test_edisgo_obj.topology.mv_grid.lv_grids[0]
         lv_grid.id = mv_id
