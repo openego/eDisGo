@@ -3,14 +3,34 @@ from types import SimpleNamespace
 import pandas as pd
 
 from edisgo.opf import timeseries_reduction
+from edisgo.opf.powermodels_opf import _merge_opf_time_frames, _with_freq
 from edisgo.opf.timeseries_reduction import get_steps_curtailment
 from edisgo.opf.timeseries_reduction import get_steps_storage
 
 
+def test_with_freq_handles_two_step_interval():
+    index = pd.DatetimeIndex(["2024-01-01", "2024-01-01 02:00"])
+
+    assert list(_with_freq(index)) == list(index)
+
+
+def test_merge_opf_time_frames_keeps_first_interval_columns():
+    timeindex = pd.date_range("2024-01-01", periods=4, freq="h")
+    first = pd.DataFrame({"a": [1.0, 2.0]}, index=timeindex[:2])
+    second = pd.DataFrame(
+        {"a": [3.0, 4.0], "b": [5.0, 6.0]}, index=timeindex[2:]
+    )
+
+    merged = _merge_opf_time_frames([first, second])
+
+    assert list(merged.columns) == ["a"]
+    assert list(merged["a"]) == [1.0, 2.0, 3.0, 4.0]
+
+
 def test_get_steps_storage_combines_critical_timesteps(monkeypatch):
     timeindex = pd.date_range("2024-01-01", periods=8, freq="h")
-    crit_nodes = pd.DataFrame({"time_index": [timeindex[2]]})
-    crit_lines = pd.DataFrame({"time_index": [timeindex[2], timeindex[5]]})
+    crit_nodes = pd.DataFrame({"time_index": [timeindex[0]]})
+    crit_lines = pd.DataFrame({"time_index": [timeindex[0], timeindex[5]]})
     monkeypatch.setattr(
         timeseries_reduction.check_tech_constraints,
         "voltage_issues",
@@ -28,7 +48,7 @@ def test_get_steps_storage_combines_critical_timesteps(monkeypatch):
 
     steps = get_steps_storage(edisgo_obj, window=1)
 
-    assert set(steps) == set(timeindex[[1, 2, 3, 4, 5, 6]])
+    assert list(steps) == list(timeindex[[0, 1, 4, 5, 6]])
 
 
 def test_get_steps_curtailment_combines_selected_timesteps(monkeypatch):
@@ -52,4 +72,4 @@ def test_get_steps_curtailment_combines_selected_timesteps(monkeypatch):
 
     steps = get_steps_curtailment(edisgo_obj, percentage=0.5)
 
-    assert set(steps) == set(timeindex[[0, 1, 3]])
+    assert list(steps) == list(timeindex[[0, 1, 3]])
