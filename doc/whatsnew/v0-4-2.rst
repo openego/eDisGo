@@ -5,3 +5,6 @@ Release date: not yet released
 
 Changes
 -------
+
+* Fix ``get_steps_storage`` and ``get_steps_curtailment`` failing on pandas 2 by replacing the removed ``append`` method in the OPF timeseries reduction.
+
