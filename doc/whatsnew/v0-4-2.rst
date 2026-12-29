@@ -5,3 +5,7 @@ Release date: not yet released
 
 Changes
 -------
+
+* Fixed switches not being found at their ``bus_open`` bus in
+  ``get_connected_components_from_bus`` and ``Topology.rings`` not being
+  recomputed after the topology changes.
