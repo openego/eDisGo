@@ -5,3 +5,7 @@ Release date: not yet released
 
 Changes
 -------
+
+* ``to_powermodels`` reads the heat pump and DSM inputs for the time steps of
+  ``TimeSeries.timeindex`` instead of by position
+  `#822 <https://github.com/openego/eDisGo/issues/822>`_

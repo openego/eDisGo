@@ -372,6 +372,49 @@ class TestPowermodelsIO:
         assert all(storage["capacity"] == 0.0 for storage in heat_storage)
         assert all(storage["charge_efficiency"] == 0.0 for storage in heat_storage)
 
+    def test_to_powermodels_hp_and_dsm_inputs_wider_than_timeindex(self):
+        """
+        Heat pump and DSM inputs that start before the time index are read for the
+        time steps of the time index only, so the result is the same as with inputs
+        cut to the time index.
+        """
+        flexible_hps = self.edisgo.heat_pump.thermal_storage_units_df.index.values
+        flexible_loads = self.edisgo.dsm.p_max.columns.values
+        kwargs = {
+            "opf_version": 1,
+            "flexible_hps": flexible_hps,
+            "flexible_loads": flexible_loads,
+        }
+        expected, _ = powermodels_io.to_powermodels(
+            copy.deepcopy(self.edisgo), **kwargs
+        )
+
+        edisgo = copy.deepcopy(self.edisgo)
+        timeindex = edisgo.timeseries.timeindex
+
+        def _widen(df):
+            # two earlier time steps with values that must not reach the OPF
+            earlier = pd.DataFrame(
+                99.0,
+                columns=df.columns,
+                index=pd.date_range(
+                    end=timeindex[0] - timeindex.freq, periods=2, freq=timeindex.freq
+                ),
+            )
+            return pd.concat([earlier, df])
+
+        for attr in ("heat_demand_df", "cop_df"):
+            setattr(edisgo.heat_pump, attr, _widen(getattr(edisgo.heat_pump, attr)))
+        for attr in ("p_min", "p_max", "e_min", "e_max"):
+            setattr(edisgo.dsm, attr, _widen(getattr(edisgo.dsm, attr)))
+
+        result, _ = powermodels_io.to_powermodels(edisgo, **kwargs)
+
+        assert result["heatpumps"] == expected["heatpumps"]
+        assert result["dsm"] == expected["dsm"]
+        for kind in ("heatpumps", "dsm"):
+            assert result["time_series"][kind] == expected["time_series"][kind]
+
     def test_to_powermodels_flexibility_bands_wider_than_timeindex(self):
         """
         Flexibility bands that span more time steps than the time index are read
