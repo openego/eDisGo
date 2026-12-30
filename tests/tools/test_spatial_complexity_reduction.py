@@ -22,6 +22,24 @@ class TestSpatialComplexityReduction:
         make_pseudo_coordinates(edisgo_root)
         return edisgo_root
 
+    def test_make_busmap_lv_grid_with_mv_grid_id(self, test_edisgo_obj): 
+        mv_id = test_edisgo_obj.topology.mv_grid.id
+        lv_grid = next(g for g in test_edisgo_obj.topology.mv_grid.lv_grids
+                       if g.id == mv_id)
+        assert lv_grid.id == mv_id  # LVGrid_1 in the test network
+        for cluster_area in ["feeder", "main_feeder"]:
+            busmap_df = spatial_complexity_reduction.make_busmap(
+                test_edisgo_obj,
+                mode="kmeansdijkstra",
+                cluster_area=cluster_area,
+                reduction_factor=0.25,
+            )
+            lv_new_buses = busmap_df.loc[lv_grid.buses_df.index, "new_bus"]
+            assert lv_new_buses.str.contains(f"_lvgd_{mv_id}_").any()
+            assert not lv_new_buses.str.fullmatch(
+                rf"Bus_mvgd_{mv_id}_F\d+_B\d+"
+            ).any()
+
     def setup_busmap_df(self, edisgo_obj):
         busmap_df = spatial_complexity_reduction.make_busmap(
             edisgo_obj,
@@ -79,7 +97,7 @@ class TestSpatialComplexityReduction:
                 0.1,
                 False,
                 does_not_raise(),
-                40,
+                41,
             ),
             (
                 "kmeansdijkstra",
@@ -87,7 +105,7 @@ class TestSpatialComplexityReduction:
                 0.1,
                 False,
                 does_not_raise(),
-                39,
+                41,
             ),
             (
                 "kmeans",
@@ -103,7 +121,7 @@ class TestSpatialComplexityReduction:
                 0.5,
                 0.1,
                 does_not_raise(),
-                46,
+                48,
             ),
             # Cluster area: 'main_feeder'
             (
@@ -112,7 +130,7 @@ class TestSpatialComplexityReduction:
                 0.1,
                 False,
                 does_not_raise(),
-                36,
+                38,
             ),
             (
                 "kmeansdijkstra",
@@ -120,7 +138,7 @@ class TestSpatialComplexityReduction:
                 0.1,
                 False,
                 does_not_raise(),
-                36,
+                38,
             ),
             (
                 "aggregate_to_main_feeder",
@@ -136,7 +154,7 @@ class TestSpatialComplexityReduction:
                 0.1,
                 False,
                 does_not_raise(),
-                36,
+                38,
             ),
             (
                 "kmeans",
@@ -152,7 +170,7 @@ class TestSpatialComplexityReduction:
                 0.5,
                 0.1,
                 does_not_raise(),
-                41,
+                43,
             ),
             # Test raising exceptions
             ("kmeans", "grid", 0, False, pytest.raises(ValueError), None),
@@ -231,8 +249,8 @@ class TestSpatialComplexityReduction:
         "n_loads, "
         "n_generators",
         [
-            ("standard_lines", True, "bus", "bus", 27, 17),
-            ("standard_lines", True, "sector", "type", 28, 18),
+            ("standard_lines", True, "bus", "bus", 27, 18),
+            ("standard_lines", True, "sector", "type", 28, 19),
             ("combined_name", False, None, None, 50, 28),
         ],
     )
@@ -270,7 +288,7 @@ class TestSpatialComplexityReduction:
             generator_aggregation_mode=generator_aggregation_mode,
         )
 
-        assert test_edisgo_obj.topology.buses_df.shape[0] == 43
+        assert test_edisgo_obj.topology.buses_df.shape[0] == 45
         assert test_edisgo_obj.topology.lines_df.shape[0] == 34
         assert test_edisgo_obj.topology.loads_df.shape[0] == n_loads
         assert test_edisgo_obj.topology.generators_df.shape[0] == n_generators
