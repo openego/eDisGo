@@ -1376,8 +1376,12 @@ def _build_heatpump(psa_net, pm, edisgo_obj, s_base, flexible_hps):
 
     """
     heat_df = psa_net.loads.loc[flexible_hps]  # electric load
-    heat_df2 = edisgo_obj.heat_pump.heat_demand_df[flexible_hps]  # thermal load
-    hp_cop = edisgo_obj.heat_pump.cop_df[flexible_hps]
+    # Select by time stamp, the inputs may cover more than the time index.
+    timeindex = edisgo_obj.timeseries.timeindex
+    heat_df2 = edisgo_obj.heat_pump.heat_demand_df.loc[
+        timeindex, flexible_hps
+    ]  # thermal load
+    hp_cop = edisgo_obj.heat_pump.cop_df.loc[timeindex, flexible_hps]
     hp_p_nom = edisgo_obj.topology.loads_df.p_set[flexible_hps]
     comparison = (heat_df2[hp_p_nom.index] > hp_cop * hp_p_nom.squeeze()).any()
     if comparison.any():
@@ -1441,6 +1445,7 @@ def _build_heat_storage(psa_net, pm, edisgo_obj, s_base, flexible_hps, opf_versi
     )
 
     from edisgo.tools.tools import align_to_edisgo_timeindex
+
     if not edisgo_obj.overlying_grid.thermal_storage_units_decentral_soc.empty:
         heat_decentral_aligned = align_to_edisgo_timeindex(
             edisgo_obj,
@@ -1450,8 +1455,7 @@ def _build_heat_storage(psa_net, pm, edisgo_obj, s_base, flexible_hps, opf_versi
         )
 
         data = pd.concat(
-            [heat_decentral_aligned]
-            * len(decentral_hps),
+            [heat_decentral_aligned] * len(decentral_hps),
             axis=1,
         ).values
     else:
@@ -1576,15 +1580,21 @@ def _build_dsm(edisgo_obj, psa_net, pm, s_base, flexible_loads):
         side management strategy.
 
     """
+    # Select by time stamp, the inputs may cover more than the time index.
+    timeindex = edisgo_obj.timeseries.timeindex
+    p_min_df, p_max_df, e_min_df, e_max_df = (
+        df.loc[timeindex, flexible_loads]
+        for df in (
+            edisgo_obj.dsm.p_min,
+            edisgo_obj.dsm.p_max,
+            edisgo_obj.dsm.e_min,
+            edisgo_obj.dsm.e_max,
+        )
+    )
     if (
         len(
             flexible_loads[
-                (
-                    edisgo_obj.dsm.p_min[flexible_loads]
-                    > edisgo_obj.dsm.p_max[flexible_loads]
-                )
-                .any()
-                .values
+                (p_min_df[flexible_loads] > p_max_df[flexible_loads]).any().values
             ]
         )
         > 0
@@ -1593,56 +1603,37 @@ def _build_dsm(edisgo_obj, psa_net, pm, s_base, flexible_loads):
             "Upper power level is smaller than lower power level for "
             "DSM loads {}! DSM loads will be changed into inflexible loads.".format(
                 flexible_loads[
-                    (
-                        edisgo_obj.dsm.p_min[flexible_loads]
-                        > edisgo_obj.dsm.p_max[flexible_loads]
-                    ).any()
+                    (p_min_df[flexible_loads] > p_max_df[flexible_loads]).any()
                 ]
             )
         )
         flexible_loads = flexible_loads[
-            ~(
-                edisgo_obj.dsm.p_min[flexible_loads]
-                > edisgo_obj.dsm.p_max[flexible_loads]
-            ).any()
+            ~(p_min_df[flexible_loads] > p_max_df[flexible_loads]).any()
         ]
     if (
-        len(
-            flexible_loads[
-                (
-                    edisgo_obj.dsm.e_min[flexible_loads]
-                    > edisgo_obj.dsm.e_max[flexible_loads]
-                ).any()
-            ]
-        )
+        len(flexible_loads[(e_min_df[flexible_loads] > e_max_df[flexible_loads]).any()])
         > 0
     ):
         logger.warning(
             "Upper energy level is smaller than lower energy level for "
             "DSM loads {}! DSM loads will be changed into inflexible loads.".format(
                 flexible_loads[
-                    (
-                        edisgo_obj.dsm.e_min[flexible_loads]
-                        > edisgo_obj.dsm.e_max[flexible_loads]
-                    ).any()
+                    (e_min_df[flexible_loads] > e_max_df[flexible_loads]).any()
                 ]
             )
         )
         flexible_loads = flexible_loads[
-            ~(
-                edisgo_obj.dsm.e_min[flexible_loads]
-                > edisgo_obj.dsm.e_max[flexible_loads]
-            ).any()
+            ~(e_min_df[flexible_loads] > e_max_df[flexible_loads]).any()
         ]
     dsm_df = psa_net.loads.loc[flexible_loads]
     for dsm_i in np.arange(len(dsm_df.index)):
         idx_bus = _mapping(psa_net, edisgo_obj, dsm_df.bus.iloc[dsm_i])
         # retrieve power factor and sign from config
         pf, sign = _get_pf(edisgo_obj, pm, idx_bus, "conventional_load")
-        p_max = edisgo_obj.dsm.p_max[dsm_df.index[dsm_i]]
-        p_min = edisgo_obj.dsm.p_min[dsm_df.index[dsm_i]]
-        e_min = edisgo_obj.dsm.e_min[dsm_df.index[dsm_i]]
-        e_max = edisgo_obj.dsm.e_max[dsm_df.index[dsm_i]]
+        p_max = p_max_df[dsm_df.index[dsm_i]]
+        p_min = p_min_df[dsm_df.index[dsm_i]]
+        e_min = e_min_df[dsm_df.index[dsm_i]]
+        e_max = e_max_df[dsm_df.index[dsm_i]]
         q = [
             sign * np.tan(np.arccos(pf)) * p_max.iloc[0],
             sign * np.tan(np.arccos(pf)) * p_min.iloc[0],
@@ -2085,10 +2076,12 @@ def _build_component_timeseries(
                 }
     elif kind == "heatpumps":
         if len(flexible_hps) > 0:
-            p_set = (edisgo_obj.heat_pump.heat_demand_df[flexible_hps] / s_base).round(
-                6
-            )
-            cop = edisgo_obj.heat_pump.cop_df[flexible_hps]
+            timeindex = edisgo_obj.timeseries.timeindex
+            p_set = (
+                edisgo_obj.heat_pump.heat_demand_df.loc[timeindex, flexible_hps]
+                / s_base
+            ).round(6)
+            cop = edisgo_obj.heat_pump.cop_df.loc[timeindex, flexible_hps]
             for comp in flexible_hps:
                 comp_i = _mapping(
                     psa_net, edisgo_obj, comp, kind, flexible_hps=flexible_hps
@@ -2099,10 +2092,16 @@ def _build_component_timeseries(
                 }
     elif kind == "dsm":
         if len(flexible_loads) > 0:
-            p_set = (edisgo_obj.dsm.p_max[flexible_loads] / s_base).round(20)
-            p_min = (edisgo_obj.dsm.p_min[flexible_loads] / s_base).round(20)
-            e_min = (edisgo_obj.dsm.e_min[flexible_loads] / s_base).round(20)
-            e_max = (edisgo_obj.dsm.e_max[flexible_loads] / s_base).round(20)
+            timeindex = edisgo_obj.timeseries.timeindex
+            p_set, p_min, e_min, e_max = (
+                (df.loc[timeindex, flexible_loads] / s_base).round(20)
+                for df in (
+                    edisgo_obj.dsm.p_max,
+                    edisgo_obj.dsm.p_min,
+                    edisgo_obj.dsm.e_min,
+                    edisgo_obj.dsm.e_max,
+                )
+            )
             for comp in flexible_loads:
                 comp_i = _mapping(
                     psa_net, edisgo_obj, comp, kind, flexible_loads=flexible_loads
