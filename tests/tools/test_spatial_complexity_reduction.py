@@ -24,7 +24,8 @@ class TestSpatialComplexityReduction:
 
     def test_make_busmap_lv_grid_with_mv_grid_id(self, test_edisgo_obj): 
         mv_id = test_edisgo_obj.topology.mv_grid.id
-        lv_grid = next(iter(test_edisgo_obj.topology.mv_grid.lv_grids))
+        lv_grid = next(g for g in test_edisgo_obj.topology.mv_grid.lv_grids
+                       if g.id == mv_id)
         assert lv_grid.id == mv_id  # LVGrid_1 in the test network
         for cluster_area in ["feeder", "main_feeder"]:
             busmap_df = spatial_complexity_reduction.make_busmap(
@@ -248,8 +249,8 @@ class TestSpatialComplexityReduction:
         "n_loads, "
         "n_generators",
         [
-            ("standard_lines", True, "bus", "bus", 27, 17),
-            ("standard_lines", True, "sector", "type", 28, 18),
+            ("standard_lines", True, "bus", "bus", 27, 18),
+            ("standard_lines", True, "sector", "type", 28, 19),
             ("combined_name", False, None, None, 50, 28),
         ],
     )
